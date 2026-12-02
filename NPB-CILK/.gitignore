@@ -1,0 +1,7 @@
+# build artifacts
+*.o
+npbparams.hpp
+sys/setparams
+common/.tool_stamp
+bin/*
+!bin/.gitignore

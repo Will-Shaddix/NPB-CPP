@@ -1,0 +1,144 @@
+#---------------------------------------------------------------------------
+#
+#                SITE- AND/OR PLATFORM-SPECIFIC DEFINITIONS.
+#
+#---------------------------------------------------------------------------
+
+#---------------------------------------------------------------------------
+# Items in this file will need to be changed for each platform.
+# (Note these definitions are inconsistent with NPB2.1.)
+#
+# NOTE: sys/setparams copies the lines "CC = ...", "CFLAGS = ...", etc.
+# verbatim into each binary's banner. Keep each of those definitions on one
+# line, and never write a plain "CFLAGS = ..." inside an ifeq block (the
+# parser does not understand make conditionals). Tool-specific flags go in
+# TOOL_CFLAGS / TOOL_LFLAGS below.
+#---------------------------------------------------------------------------
+
+#---------------------------------------------------------------------------
+# Parallel C:
+#
+# CC         - C compiler
+# CFLAGS     - C compilation arguments
+# C_INC      - any -I arguments required for compiling C
+# CLINK      - C linker
+# CLINKFLAGS - C linker flags
+# C_LIB      - any -L and -l arguments required for linking C
+#
+# compilations are done with $(CC) $(C_INC) $(CFLAGS) or
+#                            $(CC) $(CFLAGS)
+# linking is done with       $(CLINK) $(C_LIB) $(CLINKFLAGS)
+#---------------------------------------------------------------------------
+
+#---------------------------------------------------------------------------
+# Location of the OpenCilk installation (override on the command line,
+# e.g. make cg CLASS=B OPENCILK=/opt/opencilk)
+#---------------------------------------------------------------------------
+OPENCILK ?= $(HOME)/opt/opencilk-3.0
+
+#---------------------------------------------------------------------------
+# Instrumentation switch:
+#   make <bench> CLASS=S TOOL=cilksan              race detection (Cilksan)
+#   make <bench> CLASS=S TOOL=cilkscale            work/span analysis
+#   make <bench> CLASS=S TOOL=cilkscale-benchmark  wall-clock twin binary
+#                                                  for cilkscale.py
+# A TOOL build is written to bin/<bench>.<CLASS>.<TOOL> so it never
+# overwrites the uninstrumented binary. -Og comes after -O3, so it wins.
+#---------------------------------------------------------------------------
+TOOL ?=
+TOOL_CFLAGS :=
+TOOL_LFLAGS :=
+ifeq ($(TOOL),cilksan)
+TOOL_CFLAGS := -fsanitize=cilk -Og -g
+TOOL_LFLAGS := -fsanitize=cilk
+else ifeq ($(TOOL),cilkscale)
+TOOL_CFLAGS := -fcilktool=cilkscale -DNPB_CILKSCALE
+TOOL_LFLAGS := -fcilktool=cilkscale
+else ifeq ($(TOOL),cilkscale-benchmark)
+TOOL_CFLAGS := -fcilktool=cilkscale-benchmark -DNPB_CILKSCALE
+TOOL_LFLAGS := -fcilktool=cilkscale-benchmark
+else ifneq ($(TOOL),)
+$(error Unknown TOOL=$(TOOL); use cilksan, cilkscale or cilkscale-benchmark)
+endif
+
+#---------------------------------------------------------------------------
+# This is the C compiler used for OpenCilk programs
+#---------------------------------------------------------------------------
+CC = $(OPENCILK)/bin/clang++ -std=c++17
+
+
+# This links C programs; usually the same as ${CC}
+CLINK	= $(CC)
+
+
+#---------------------------------------------------------------------------
+# These macros are passed to the linker
+#---------------------------------------------------------------------------
+C_LIB  = -lm
+
+
+#---------------------------------------------------------------------------
+# These macros are passed to the compiler
+#---------------------------------------------------------------------------
+C_INC = -I../common
+
+
+#---------------------------------------------------------------------------
+# Global *compile time* flags for C programs
+#---------------------------------------------------------------------------
+CFLAGS	= -O3 -fopencilk -mcmodel=medium $(TOOL_CFLAGS)
+
+
+#---------------------------------------------------------------------------
+# Global *link time* flags. Flags for increasing maximum executable
+# size usually go here.
+#---------------------------------------------------------------------------
+CLINKFLAGS = -O3 -fopencilk -mcmodel=medium $(TOOL_LFLAGS)
+
+
+#---------------------------------------------------------------------------
+# Utilities C:
+#
+# This is the C compiler used to compile C utilities.  Flags required by
+# this compiler go here also; typically there are few flags required; hence
+# there are no separate macros provided for such flags.
+# -fopencilk makes the compiler define __cilk (the OpenCilk version), which
+# setparams records in every binary.
+#---------------------------------------------------------------------------
+UCC	= $(OPENCILK)/bin/clang++ -fopencilk
+
+
+#---------------------------------------------------------------------------
+# Destination of executables, relative to subdirs of the main directory. .
+#---------------------------------------------------------------------------
+BINDIR	= ../bin
+
+
+#---------------------------------------------------------------------------
+# The variable RAND controls which random number generator
+# is used. It is described in detail in Doc/README.install.
+# Use "randi8" unless there is a reason to use another one.
+# Other allowed values are "randi8_safe", "randdp" and "randdpvec"
+#---------------------------------------------------------------------------
+# RAND   = randi8
+# The following is highly reliable but may be slow:
+RAND   = randdp
+
+
+#---------------------------------------------------------------------------
+# The variable WTIME is the name of the wtime source code module in the
+# NPB2.x/common directory.
+# For most machines,       use wtime.c
+# For SGI power challenge: use wtime_sgi64.c
+#---------------------------------------------------------------------------
+WTIME  = wtime.cpp
+
+
+#---------------------------------------------------------------------------
+# Enable if either Cray or IBM:
+# (no such flag for most machines: see common/wtime.h)
+# This is used by the C compiler to pass the machine name to common/wtime.h,
+# where the C/Fortran binding interface format is determined
+#---------------------------------------------------------------------------
+# MACHINE	=	-DCRAY
+# MACHINE	=	-DIBM
