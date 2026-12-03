@@ -48,18 +48,16 @@ Authors of the C++ code:
 
 ------------------------------------------------------------------------------
 
-The Intel TBB version is a parallel implementation of the serial C++ version
-Intel TBB version: https://github.com/GMAP/NPB-CPP/tree/master/NPB-TBB
+The OpenCilk version is a parallel implementation of the serial C++ version
+OpenCilk version: https://github.com/GMAP/NPB-CPP/tree/master/NPB-CILK
 
-Authors of the Intel TBB code:
-	Júnior Löff <loffjh@gmail.com>
-	
-*/
+The OpenCilk code is derived from the Intel TBB version by Júnior Löff.
+Authors of the OpenCilk code:
+	William Shaddix
+*/ 
 
-#include "tbb/parallel_for.h"
-#include "tbb/blocked_range.h"
-#include "tbb/task_scheduler_init.h"
 #include "../common/npb-CPP.hpp"
+#include "../common/npb-cilk.hpp"
 #include "npbparams.hpp"
 
 #define IMAX PROBLEM_SIZE
@@ -160,6 +158,29 @@ static void x_solve();
 static void y_solve();
 static void z_solve();
 
+/*
+ * ---------------------------------------------------------------------
+ * scratch of the block-tridiagonal solvers: fjac, njac and lhs, global
+ * arrays in NPB-SER, about 1000*(PROBLEM_SIZE+1) bytes together
+ * (400 KB at class D, 1 MB at class E). every block of the solver
+ * loops allocates its own set on the heap (DC-8); new[] instead of
+ * malloc so that Cilksan sees the allocation (see FT).
+ * ---------------------------------------------------------------------
+ */
+struct solve_scratch{
+	double (*fjac)[5][5];
+	double (*njac)[5][5];
+	double (*lhs)[3][5][5];
+	solve_scratch(){
+		fjac = new double[PROBLEM_SIZE+1][5][5];
+		njac = new double[PROBLEM_SIZE+1][5][5];
+		lhs = new double[PROBLEM_SIZE+1][3][5][5];
+	}
+	~solve_scratch(){delete[] fjac; delete[] njac; delete[] lhs;}
+	solve_scratch(const solve_scratch&) = delete;
+	solve_scratch& operator=(const solve_scratch&) = delete;
+};
+
 /* bt */
 int main(int argc, char* argv[]){
 #if defined(DO_NOT_ALLOCATE_ARRAYS_WITH_DYNAMIC_MEMORY_AND_AS_SINGLE_DIMENSION)
@@ -171,15 +192,6 @@ int main(int argc, char* argv[]){
 	boolean verified;
 	char class_npb;
 	char* t_names[T_LAST+1];
-
-	int num_workers;
-	if(const char * nw = std::getenv("TBB_NUM_THREADS")) {
-	  	num_workers = atoi(nw);
-	} else {
-	  	num_workers = 1;
-	}
-
-	tbb::task_scheduler_init init(num_workers);
 	/*
 	 * ---------------------------------------------------------------------
 	 * root node reads input file (if it exists) else takes
@@ -221,7 +233,7 @@ int main(int argc, char* argv[]){
 	}else{
 		timeron=FALSE;
 	}
-	printf("\n\n NAS Parallel Benchmarks 4.1 Parallel C++ version with Intel TBB - BT Benchmark\n\n");
+	printf("\n\n NAS Parallel Benchmarks 4.1 Parallel C++ version with OpenCilk - BT Benchmark\n\n");
 	printf(" Size: %4dx%4dx%4d\n",grid_points[0],grid_points[1],grid_points[2]);
 	printf(" Iterations: %4d    dt: %10.6f\n",niter,dt);
 	printf("\n");
@@ -243,6 +255,7 @@ int main(int argc, char* argv[]){
 	initialize();
 	for(i=1;i<=T_LAST;i++){timer_clear(i);}
 	timer_start(1);
+	NPB_WSP_BEGIN();
 	for(step=1; step<=niter; step++){
 		if((step%20)==0||step==1){
 			printf(" Time step %4d\n",step);
@@ -250,6 +263,7 @@ int main(int argc, char* argv[]){
 		adi();
 	}
 	timer_stop(1);
+	NPB_WSP_END("bt");
 	tmax=timer_read(1);
 	verify(niter, &class_npb, &verified);
 	n3=1.0*grid_points[0]*grid_points[1]*grid_points[2];
@@ -261,7 +275,6 @@ int main(int argc, char* argv[]){
 	}else{
 		mflops=0.0;
 	}
-	setenv("TBB_NUM_THREADS","1",0);
 	c_print_results((char*)"BT",
 			class_npb,
 			grid_points[0],
@@ -276,7 +289,7 @@ int main(int argc, char* argv[]){
 			(char*)COMPILETIME,
 			(char*)COMPILERVERSION,
 			(char*)LIBVERSION,
-			std::getenv("TBB_NUM_THREADS"),
+			npb_cilk::nworkers_string(),
 			(char*)CS1,
 			(char*)CS2,
 			(char*)CS3,
@@ -322,21 +335,20 @@ int main(int argc, char* argv[]){
  */
 void add(){
 	int i, j, k, m;
+	/* loop bounds in locals: with a global in the bound, the compiler
+	   spawns one task per iteration instead of splitting the loop */
+	const int gp0=grid_points[0], gp1=grid_points[1], gp2=grid_points[2];
 	if(timeron){timer_start(T_ADD);}
-
-	tbb::parallel_for(tbb::blocked_range<size_t>(1,grid_points[2]-1),[&](const tbb::blocked_range<size_t>& r){
-		int k, i, j, m;
-		for (k = r.begin(); k < r.end(); k++) {
-			for(j=1; j<=grid_points[1]-2; j++){
-				for(i=1; i<=grid_points[0]-2; i++){
-					for(m=0; m<5; m++){
-						u[k][j][i][m]=u[k][j][i][m]+rhs[k][j][i][m];
-					}
+	cilk_for(int k=1; k<=gp2-2; k++){
+		int i, j, m;
+		for(j=1; j<=grid_points[1]-2; j++){
+			for(i=1; i<=grid_points[0]-2; i++){
+				for(m=0; m<5; m++){
+					u[k][j][i][m]=u[k][j][i][m]+rhs[k][j][i][m];
 				}
 			}
 		}
-	});
-	
+	}
 	if(timeron){timer_stop(T_ADD);}
 }
 
@@ -732,6 +744,9 @@ void binvrhs(double lhs[5][5], double r[5]){
 void compute_rhs(){
 	int i, j, k, m;
 	double rho_inv, uijk, up1, um1, vijk, vp1, vm1, wijk, wp1, wm1;
+	/* loop bounds in locals: with a global in the bound, the compiler
+	   spawns one task per iteration instead of splitting the loop */
+	const int gp0=grid_points[0], gp1=grid_points[1], gp2=grid_points[2];
 	if(timeron){timer_start(T_RHS);}
 	/*
 	 * ---------------------------------------------------------------------
@@ -739,27 +754,23 @@ void compute_rhs(){
 	 * and the speed of sound.
 	 * ---------------------------------------------------------------------
 	 */
-	tbb::parallel_for(tbb::blocked_range<size_t>(0,grid_points[2]),[&](const tbb::blocked_range<size_t>& r){
-    	int k, j, i;
-    	double rho_inv;
-
-		for(k=r.begin(); k!=r.end(); k++){
-			for(j=0; j<=grid_points[1]-1; j++){
-				for(i=0; i<=grid_points[0]-1; i++){
-					rho_inv=1.0/u[k][j][i][0];
-					rho_i[k][j][i]=rho_inv;
-					us[k][j][i]=u[k][j][i][1]*rho_inv;
-					vs[k][j][i]=u[k][j][i][2]*rho_inv;
-					ws[k][j][i]=u[k][j][i][3]*rho_inv;
-					square[k][j][i]=0.5*(
-							u[k][j][i][1]*u[k][j][i][1]+ 
-							u[k][j][i][2]*u[k][j][i][2]+
-							u[k][j][i][3]*u[k][j][i][3])*rho_inv;
-					qs[k][j][i]=square[k][j][i]*rho_inv;
-				}
+	cilk_for(int k=0; k<=gp2-1; k++){
+		int i, j, m; double rho_inv, uijk, up1, um1, vijk, vp1, vm1, wijk, wp1, wm1;
+		for(j=0; j<=grid_points[1]-1; j++){
+			for(i=0; i<=grid_points[0]-1; i++){
+				rho_inv=1.0/u[k][j][i][0];
+				rho_i[k][j][i]=rho_inv;
+				us[k][j][i]=u[k][j][i][1]*rho_inv;
+				vs[k][j][i]=u[k][j][i][2]*rho_inv;
+				ws[k][j][i]=u[k][j][i][3]*rho_inv;
+				square[k][j][i]=0.5*(
+						u[k][j][i][1]*u[k][j][i][1]+ 
+						u[k][j][i][2]*u[k][j][i][2]+
+						u[k][j][i][3]*u[k][j][i][3])*rho_inv;
+				qs[k][j][i]=square[k][j][i]*rho_inv;
 			}
 		}
-	});
+	}
 	/*
 	 * ---------------------------------------------------------------------
 	 * copy the exact forcing term to the right hand side; because 
@@ -767,122 +778,116 @@ void compute_rhs(){
 	 * including the boundary                   
 	 * ---------------------------------------------------------------------
 	 */
-	tbb::parallel_for(tbb::blocked_range<size_t>(0,grid_points[2]),[&](const tbb::blocked_range<size_t>& r){
-    	int k, j, i, m;
-		for(k=r.begin(); k!=r.end(); k++){
-			for(j=0; j<=grid_points[1]-1; j++){
-				for(i=0; i<=grid_points[0]-1; i++){
-					for(m=0; m<5; m++){
-						rhs[k][j][i][m]=forcing[k][j][i][m];
-					}
+	cilk_for(int k=0; k<=gp2-1; k++){
+		int i, j, m; double rho_inv, uijk, up1, um1, vijk, vp1, vm1, wijk, wp1, wm1;
+		for(j=0; j<=grid_points[1]-1; j++){
+			for(i=0; i<=grid_points[0]-1; i++){
+				for(m=0; m<5; m++){
+					rhs[k][j][i][m]=forcing[k][j][i][m];
 				}
 			}
 		}
-	});
+	}
 	if(timeron){timer_start(T_RHSX);}
 	/*
 	 * ---------------------------------------------------------------------
 	 * compute xi-direction fluxes 
 	 * ---------------------------------------------------------------------
 	 */
-	tbb::parallel_for(tbb::blocked_range<size_t>(1,grid_points[2]-1),[&](const tbb::blocked_range<size_t>& r){
-    	double uijk, up1, um1;
-    	int k, j, i;
-    	
-		for(k=r.begin(); k!=r.end(); k++){
-			for(j=1; j<=grid_points[1]-2; j++){
-				for(i=1; i<=grid_points[0]-2; i++){
-					uijk=us[k][j][i];
-					up1=us[k][j][i+1];
-					um1=us[k][j][i-1];
-					rhs[k][j][i][0]=rhs[k][j][i][0]+dx1tx1* 
-						(u[k][j][i+1][0]-2.0*u[k][j][i][0]+ 
-						 u[k][j][i-1][0])-
-						tx2*(u[k][j][i+1][1]-u[k][j][i-1][1]);
-					rhs[k][j][i][1]=rhs[k][j][i][1]+dx2tx1* 
-						(u[k][j][i+1][1]-2.0*u[k][j][i][1]+ 
-						 u[k][j][i-1][1])+
-						xxcon2*con43*(up1-2.0*uijk+um1)-
-						tx2*(u[k][j][i+1][1]*up1- 
-								u[k][j][i-1][1]*um1+
-								(u[k][j][i+1][4]- square[k][j][i+1]-
-								 u[k][j][i-1][4]+ square[k][j][i-1])*
-								c2);
-					rhs[k][j][i][2]=rhs[k][j][i][2]+dx3tx1* 
-						(u[k][j][i+1][2]-2.0*u[k][j][i][2]+
-						 u[k][j][i-1][2])+
-						xxcon2*(vs[k][j][i+1]-2.0*vs[k][j][i]+
-								vs[k][j][i-1])-
-						tx2*(u[k][j][i+1][2]*up1- 
-								u[k][j][i-1][2]*um1);
-					rhs[k][j][i][3]=rhs[k][j][i][3]+dx4tx1* 
-						(u[k][j][i+1][3]-2.0*u[k][j][i][3]+
-						 u[k][j][i-1][3])+
-						xxcon2*(ws[k][j][i+1]-2.0*ws[k][j][i]+
-								ws[k][j][i-1])-
-						tx2*(u[k][j][i+1][3]*up1- 
-								u[k][j][i-1][3]*um1);
-					rhs[k][j][i][4]=rhs[k][j][i][4]+dx5tx1* 
-						(u[k][j][i+1][4]-2.0*u[k][j][i][4]+
-						 u[k][j][i-1][4])+
-						xxcon3*(qs[k][j][i+1]-2.0*qs[k][j][i]+
-								qs[k][j][i-1])+
-						xxcon4*(up1*up1-2.0*uijk*uijk+ 
-								um1*um1)+
-						xxcon5*(u[k][j][i+1][4]*rho_i[k][j][i+1]- 
-								2.0*u[k][j][i][4]*rho_i[k][j][i]+
-								u[k][j][i-1][4]*rho_i[k][j][i-1])-
-						tx2*((c1*u[k][j][i+1][4]- 
-									c2*square[k][j][i+1])*up1-
-								(c1*u[k][j][i-1][4]- 
-								 c2*square[k][j][i-1])*um1);
-				}
+	cilk_for(int k=1; k<=gp2-2; k++){
+		int i, j, m; double rho_inv, uijk, up1, um1, vijk, vp1, vm1, wijk, wp1, wm1;
+		for(j=1; j<=grid_points[1]-2; j++){
+			for(i=1; i<=grid_points[0]-2; i++){
+				uijk=us[k][j][i];
+				up1=us[k][j][i+1];
+				um1=us[k][j][i-1];
+				rhs[k][j][i][0]=rhs[k][j][i][0]+dx1tx1* 
+					(u[k][j][i+1][0]-2.0*u[k][j][i][0]+ 
+					 u[k][j][i-1][0])-
+					tx2*(u[k][j][i+1][1]-u[k][j][i-1][1]);
+				rhs[k][j][i][1]=rhs[k][j][i][1]+dx2tx1* 
+					(u[k][j][i+1][1]-2.0*u[k][j][i][1]+ 
+					 u[k][j][i-1][1])+
+					xxcon2*con43*(up1-2.0*uijk+um1)-
+					tx2*(u[k][j][i+1][1]*up1- 
+							u[k][j][i-1][1]*um1+
+							(u[k][j][i+1][4]- square[k][j][i+1]-
+							 u[k][j][i-1][4]+ square[k][j][i-1])*
+							c2);
+				rhs[k][j][i][2]=rhs[k][j][i][2]+dx3tx1* 
+					(u[k][j][i+1][2]-2.0*u[k][j][i][2]+
+					 u[k][j][i-1][2])+
+					xxcon2*(vs[k][j][i+1]-2.0*vs[k][j][i]+
+							vs[k][j][i-1])-
+					tx2*(u[k][j][i+1][2]*up1- 
+							u[k][j][i-1][2]*um1);
+				rhs[k][j][i][3]=rhs[k][j][i][3]+dx4tx1* 
+					(u[k][j][i+1][3]-2.0*u[k][j][i][3]+
+					 u[k][j][i-1][3])+
+					xxcon2*(ws[k][j][i+1]-2.0*ws[k][j][i]+
+							ws[k][j][i-1])-
+					tx2*(u[k][j][i+1][3]*up1- 
+							u[k][j][i-1][3]*um1);
+				rhs[k][j][i][4]=rhs[k][j][i][4]+dx5tx1* 
+					(u[k][j][i+1][4]-2.0*u[k][j][i][4]+
+					 u[k][j][i-1][4])+
+					xxcon3*(qs[k][j][i+1]-2.0*qs[k][j][i]+
+							qs[k][j][i-1])+
+					xxcon4*(up1*up1-2.0*uijk*uijk+ 
+							um1*um1)+
+					xxcon5*(u[k][j][i+1][4]*rho_i[k][j][i+1]- 
+							2.0*u[k][j][i][4]*rho_i[k][j][i]+
+							u[k][j][i-1][4]*rho_i[k][j][i-1])-
+					tx2*((c1*u[k][j][i+1][4]- 
+								c2*square[k][j][i+1])*up1-
+							(c1*u[k][j][i-1][4]- 
+							 c2*square[k][j][i-1])*um1);
 			}
-			/*
-			 * ---------------------------------------------------------------------
-			 * add fourth order xi-direction dissipation               
-			 * ---------------------------------------------------------------------
-			 */
-			for(j=1; j<=grid_points[1]-2; j++){
-				i=1;
-				for(m=0; m<5; m++){
-					rhs[k][j][i][m]=rhs[k][j][i][m]-dssp* 
-						(5.0*u[k][j][i][m]-4.0*u[k][j][i+1][m]+
-						 u[k][j][i+2][m]);
-				}
-				i=2;
-				for(m=0; m<5; m++){
-					rhs[k][j][i][m]=rhs[k][j][i][m]-dssp* 
-						(-4.0*u[k][j][i-1][m]+6.0*u[k][j][i][m]-
-						 4.0*u[k][j][i+1][m]+u[k][j][i+2][m]);
-				}
+		}
+		/*
+		 * ---------------------------------------------------------------------
+		 * add fourth order xi-direction dissipation               
+		 * ---------------------------------------------------------------------
+		 */
+		for(j=1; j<=grid_points[1]-2; j++){
+			i=1;
+			for(m=0; m<5; m++){
+				rhs[k][j][i][m]=rhs[k][j][i][m]-dssp* 
+					(5.0*u[k][j][i][m]-4.0*u[k][j][i+1][m]+
+					 u[k][j][i+2][m]);
 			}
-			for(j=1; j<=grid_points[1]-2; j++){
-				for(i=3; i<=grid_points[0]-4; i++){
-					for(m=0; m<5; m++){
-						rhs[k][j][i][m]=rhs[k][j][i][m]-dssp * 
-							(u[k][j][i-2][m]-4.0*u[k][j][i-1][m]+ 
-							 6.0*u[k][j][i][m]-4.0*u[k][j][i+1][m]+ 
-							 u[k][j][i+2][m]);
-					}
-				}
+			i=2;
+			for(m=0; m<5; m++){
+				rhs[k][j][i][m]=rhs[k][j][i][m]-dssp* 
+					(-4.0*u[k][j][i-1][m]+6.0*u[k][j][i][m]-
+					 4.0*u[k][j][i+1][m]+u[k][j][i+2][m]);
 			}
-			for(j=1; j<=grid_points[1]-2; j++){
-				i=grid_points[0]-3;
+		}
+		for(j=1; j<=grid_points[1]-2; j++){
+			for(i=3; i<=grid_points[0]-4; i++){
 				for(m=0; m<5; m++){
-					rhs[k][j][i][m]=rhs[k][j][i][m]-dssp*
+					rhs[k][j][i][m]=rhs[k][j][i][m]-dssp * 
 						(u[k][j][i-2][m]-4.0*u[k][j][i-1][m]+ 
-						 6.0*u[k][j][i][m]-4.0*u[k][j][i+1][m]);
-				}
-				i=grid_points[0]-2;
-				for(m=0; m<5; m++){
-					rhs[k][j][i][m]=rhs[k][j][i][m]-dssp*
-						(u[k][j][i-2][m]-4.*u[k][j][i-1][m]+
-						 5.*u[k][j][i][m]);
+						 6.0*u[k][j][i][m]-4.0*u[k][j][i+1][m]+ 
+						 u[k][j][i+2][m]);
 				}
 			}
 		}
-	});
+		for(j=1; j<=grid_points[1]-2; j++){
+			i=grid_points[0]-3;
+			for(m=0; m<5; m++){
+				rhs[k][j][i][m]=rhs[k][j][i][m]-dssp*
+					(u[k][j][i-2][m]-4.0*u[k][j][i-1][m]+ 
+					 6.0*u[k][j][i][m]-4.0*u[k][j][i+1][m]);
+			}
+			i=grid_points[0]-2;
+			for(m=0; m<5; m++){
+				rhs[k][j][i][m]=rhs[k][j][i][m]-dssp*
+					(u[k][j][i-2][m]-4.*u[k][j][i-1][m]+
+					 5.*u[k][j][i][m]);
+			}
+		}
+	}
 	if(timeron){timer_stop(T_RHSX);}
 	if(timeron){timer_start(T_RHSY);}
 	/*
@@ -890,109 +895,104 @@ void compute_rhs(){
 	 * compute eta-direction fluxes 
 	 * ---------------------------------------------------------------------
 	 */
-	tbb::parallel_for(tbb::blocked_range<size_t>(1,grid_points[2]-1),[&](const tbb::blocked_range<size_t>& r){
-    	double vijk, vp1, vm1;
-    	int k, j, i;
-    	
-		for(k=r.begin(); k!=r.end(); k++){
-			for(j=1; j<=grid_points[1]-2; j++){
-				for(i=1; i<=grid_points[0]-2; i++){
-					vijk=vs[k][j][i];
-					vp1=vs[k][j+1][i];
-					vm1=vs[k][j-1][i];
-					rhs[k][j][i][0]=rhs[k][j][i][0]+dy1ty1* 
-						(u[k][j+1][i][0]-2.0*u[k][j][i][0]+ 
-						 u[k][j-1][i][0])-
-						ty2*(u[k][j+1][i][2]-u[k][j-1][i][2]);
-					rhs[k][j][i][1]=rhs[k][j][i][1]+dy2ty1* 
-						(u[k][j+1][i][1]-2.0*u[k][j][i][1]+ 
-						 u[k][j-1][i][1])+
-						yycon2*(us[k][j+1][i]-2.0*us[k][j][i]+ 
-								us[k][j-1][i])-
-						ty2*(u[k][j+1][i][1]*vp1- 
-								u[k][j-1][i][1]*vm1);
-					rhs[k][j][i][2]=rhs[k][j][i][2]+dy3ty1* 
-						(u[k][j+1][i][2]-2.0*u[k][j][i][2]+ 
-						 u[k][j-1][i][2])+
-						yycon2*con43*(vp1-2.0*vijk+vm1)-
-						ty2*(u[k][j+1][i][2]*vp1- 
-								u[k][j-1][i][2]*vm1+
-								(u[k][j+1][i][4]-square[k][j+1][i]- 
-								 u[k][j-1][i][4]+square[k][j-1][i])
-								*c2);
-					rhs[k][j][i][3]=rhs[k][j][i][3]+dy4ty1* 
-						(u[k][j+1][i][3]-2.0*u[k][j][i][3]+ 
-						 u[k][j-1][i][3])+
-						yycon2*(ws[k][j+1][i]-2.0*ws[k][j][i]+ 
-								ws[k][j-1][i])-
-						ty2*(u[k][j+1][i][3]*vp1- 
-								u[k][j-1][i][3]*vm1);
-					rhs[k][j][i][4]=rhs[k][j][i][4]+dy5ty1* 
-						(u[k][j+1][i][4]-2.0*u[k][j][i][4]+ 
-						 u[k][j-1][i][4])+
-						yycon3*(qs[k][j+1][i]-2.0*qs[k][j][i]+ 
-								qs[k][j-1][i])+
-						yycon4*(vp1*vp1-2.0*vijk*vijk+ 
-								vm1*vm1)+
-						yycon5*(u[k][j+1][i][4]*rho_i[k][j+1][i]- 
-								2.0*u[k][j][i][4]*rho_i[k][j][i]+
-								u[k][j-1][i][4]*rho_i[k][j-1][i])-
-						ty2*((c1*u[k][j+1][i][4]- 
-									c2*square[k][j+1][i])*vp1-
-								(c1*u[k][j-1][i][4]- 
-								 c2*square[k][j-1][i])*vm1);
-				}
+	cilk_for(int k=1; k<=gp2-2; k++){
+		int i, j, m; double rho_inv, uijk, up1, um1, vijk, vp1, vm1, wijk, wp1, wm1;
+		for(j=1; j<=grid_points[1]-2; j++){
+			for(i=1; i<=grid_points[0]-2; i++){
+				vijk=vs[k][j][i];
+				vp1=vs[k][j+1][i];
+				vm1=vs[k][j-1][i];
+				rhs[k][j][i][0]=rhs[k][j][i][0]+dy1ty1* 
+					(u[k][j+1][i][0]-2.0*u[k][j][i][0]+ 
+					 u[k][j-1][i][0])-
+					ty2*(u[k][j+1][i][2]-u[k][j-1][i][2]);
+				rhs[k][j][i][1]=rhs[k][j][i][1]+dy2ty1* 
+					(u[k][j+1][i][1]-2.0*u[k][j][i][1]+ 
+					 u[k][j-1][i][1])+
+					yycon2*(us[k][j+1][i]-2.0*us[k][j][i]+ 
+							us[k][j-1][i])-
+					ty2*(u[k][j+1][i][1]*vp1- 
+							u[k][j-1][i][1]*vm1);
+				rhs[k][j][i][2]=rhs[k][j][i][2]+dy3ty1* 
+					(u[k][j+1][i][2]-2.0*u[k][j][i][2]+ 
+					 u[k][j-1][i][2])+
+					yycon2*con43*(vp1-2.0*vijk+vm1)-
+					ty2*(u[k][j+1][i][2]*vp1- 
+							u[k][j-1][i][2]*vm1+
+							(u[k][j+1][i][4]-square[k][j+1][i]- 
+							 u[k][j-1][i][4]+square[k][j-1][i])
+							*c2);
+				rhs[k][j][i][3]=rhs[k][j][i][3]+dy4ty1* 
+					(u[k][j+1][i][3]-2.0*u[k][j][i][3]+ 
+					 u[k][j-1][i][3])+
+					yycon2*(ws[k][j+1][i]-2.0*ws[k][j][i]+ 
+							ws[k][j-1][i])-
+					ty2*(u[k][j+1][i][3]*vp1- 
+							u[k][j-1][i][3]*vm1);
+				rhs[k][j][i][4]=rhs[k][j][i][4]+dy5ty1* 
+					(u[k][j+1][i][4]-2.0*u[k][j][i][4]+ 
+					 u[k][j-1][i][4])+
+					yycon3*(qs[k][j+1][i]-2.0*qs[k][j][i]+ 
+							qs[k][j-1][i])+
+					yycon4*(vp1*vp1-2.0*vijk*vijk+ 
+							vm1*vm1)+
+					yycon5*(u[k][j+1][i][4]*rho_i[k][j+1][i]- 
+							2.0*u[k][j][i][4]*rho_i[k][j][i]+
+							u[k][j-1][i][4]*rho_i[k][j-1][i])-
+					ty2*((c1*u[k][j+1][i][4]- 
+								c2*square[k][j+1][i])*vp1-
+							(c1*u[k][j-1][i][4]- 
+							 c2*square[k][j-1][i])*vm1);
 			}
-			/*
-			 * ---------------------------------------------------------------------
-			 * add fourth order eta-direction dissipation         
-			 * ---------------------------------------------------------------------
-			 */
-			j=1;
+		}
+		/*
+		 * ---------------------------------------------------------------------
+		 * add fourth order eta-direction dissipation         
+		 * ---------------------------------------------------------------------
+		 */
+		j=1;
+		for(i=1; i<=grid_points[0]-2; i++){
+			for(m=0; m<5; m++){
+				rhs[k][j][i][m]=rhs[k][j][i][m]-dssp* 
+					(5.0*u[k][j][i][m]-4.0*u[k][j+1][i][m]+
+					 u[k][j+2][i][m]);
+			}
+		}
+		j=2;
+		for(i=1; i<=grid_points[0]-2; i++){
+			for(m=0; m<5; m++){
+				rhs[k][j][i][m]=rhs[k][j][i][m]-dssp* 
+					(-4.0*u[k][j-1][i][m]+6.0*u[k][j][i][m]-
+					 4.0*u[k][j+1][i][m]+u[k][j+2][i][m]);
+			}
+		}
+		for(j=3; j<=grid_points[1]-4; j++){
 			for(i=1; i<=grid_points[0]-2; i++){
 				for(m=0; m<5; m++){
 					rhs[k][j][i][m]=rhs[k][j][i][m]-dssp* 
-						(5.0*u[k][j][i][m]-4.0*u[k][j+1][i][m]+
+						(u[k][j-2][i][m]-4.0*u[k][j-1][i][m]+ 
+						 6.0*u[k][j][i][m]-4.0*u[k][j+1][i][m]+ 
 						 u[k][j+2][i][m]);
 				}
 			}
-			j=2;
-			for(i=1; i<=grid_points[0]-2; i++){
-				for(m=0; m<5; m++){
-					rhs[k][j][i][m]=rhs[k][j][i][m]-dssp* 
-						(-4.0*u[k][j-1][i][m]+6.0*u[k][j][i][m]-
-						 4.0*u[k][j+1][i][m]+u[k][j+2][i][m]);
-				}
-			}
-			for(j=3; j<=grid_points[1]-4; j++){
-				for(i=1; i<=grid_points[0]-2; i++){
-					for(m=0; m<5; m++){
-						rhs[k][j][i][m]=rhs[k][j][i][m]-dssp* 
-							(u[k][j-2][i][m]-4.0*u[k][j-1][i][m]+ 
-							 6.0*u[k][j][i][m]-4.0*u[k][j+1][i][m]+ 
-							 u[k][j+2][i][m]);
-					}
-				}
-			}
-			j=grid_points[1]-3;
-			for(i=1; i<=grid_points[0]-2; i++){
-				for(m=0; m<5; m++){
-					rhs[k][j][i][m]=rhs[k][j][i][m]-dssp*
-						(u[k][j-2][i][m]-4.0*u[k][j-1][i][m]+ 
-						 6.0*u[k][j][i][m]-4.0*u[k][j+1][i][m]);
-				}
-			}
-			j=grid_points[1]-2;
-			for(i=1; i<=grid_points[0]-2; i++){
-				for(m=0; m<5; m++){
-					rhs[k][j][i][m]=rhs[k][j][i][m]-dssp*
-						(u[k][j-2][i][m]-4.*u[k][j-1][i][m]+
-						 5.*u[k][j][i][m]);
-				}
+		}
+		j=grid_points[1]-3;
+		for(i=1; i<=grid_points[0]-2; i++){
+			for(m=0; m<5; m++){
+				rhs[k][j][i][m]=rhs[k][j][i][m]-dssp*
+					(u[k][j-2][i][m]-4.0*u[k][j-1][i][m]+ 
+					 6.0*u[k][j][i][m]-4.0*u[k][j+1][i][m]);
 			}
 		}
-	});
-
+		j=grid_points[1]-2;
+		for(i=1; i<=grid_points[0]-2; i++){
+			for(m=0; m<5; m++){
+				rhs[k][j][i][m]=rhs[k][j][i][m]-dssp*
+					(u[k][j-2][i][m]-4.*u[k][j-1][i][m]+
+					 5.*u[k][j][i][m]);
+			}
+		}
+	}
 	if(timeron){timer_stop(T_RHSY);}
 	if(timeron){timer_start(T_RHSZ);}
 	/*
@@ -1000,152 +1000,130 @@ void compute_rhs(){
 	 * compute zeta-direction fluxes 
 	 * ---------------------------------------------------------------------
 	 */
-	tbb::parallel_for(tbb::blocked_range<size_t>(1,grid_points[2]-1),[&](const tbb::blocked_range<size_t>& r){
-    	double wijk, wp1, wm1;
-    	int k, j, i;
-    	
-		for(k=r.begin(); k!=r.end(); k++){
-			for(j=1; j<=grid_points[1]-2; j++){
-				for(i=1; i<=grid_points[0]-2; i++){
-					wijk=ws[k][j][i];
-					wp1=ws[k+1][j][i];
-					wm1=ws[k-1][j][i];
-					rhs[k][j][i][0]=rhs[k][j][i][0]+dz1tz1* 
-						(u[k+1][j][i][0]-2.0*u[k][j][i][0]+ 
-						 u[k-1][j][i][0])-
-						tz2*(u[k+1][j][i][3]-u[k-1][j][i][3]);
-					rhs[k][j][i][1]=rhs[k][j][i][1]+dz2tz1* 
-						(u[k+1][j][i][1]-2.0*u[k][j][i][1]+ 
-						 u[k-1][j][i][1])+
-						zzcon2*(us[k+1][j][i]-2.0*us[k][j][i]+ 
-								us[k-1][j][i])-
-						tz2*(u[k+1][j][i][1]*wp1- 
-								u[k-1][j][i][1]*wm1);
-					rhs[k][j][i][2]=rhs[k][j][i][2]+dz3tz1* 
-						(u[k+1][j][i][2]-2.0*u[k][j][i][2]+ 
-						 u[k-1][j][i][2])+
-						zzcon2*(vs[k+1][j][i]-2.0*vs[k][j][i]+ 
-								vs[k-1][j][i])-
-						tz2*(u[k+1][j][i][2]*wp1- 
-								u[k-1][j][i][2]*wm1);
-					rhs[k][j][i][3]=rhs[k][j][i][3]+dz4tz1* 
-						(u[k+1][j][i][3]-2.0*u[k][j][i][3]+ 
-						 u[k-1][j][i][3])+
-						zzcon2*con43*(wp1-2.0*wijk+wm1)-
-						tz2*(u[k+1][j][i][3]*wp1- 
-								u[k-1][j][i][3]*wm1+
-								(u[k+1][j][i][4]-square[k+1][j][i]- 
-								 u[k-1][j][i][4]+square[k-1][j][i])
-								*c2);
-					rhs[k][j][i][4]=rhs[k][j][i][4]+dz5tz1* 
-						(u[k+1][j][i][4]-2.0*u[k][j][i][4]+ 
-						 u[k-1][j][i][4])+
-						zzcon3*(qs[k+1][j][i]-2.0*qs[k][j][i]+ 
-								qs[k-1][j][i])+
-						zzcon4*(wp1*wp1-2.0*wijk*wijk+ 
-								wm1*wm1)+
-						zzcon5*(u[k+1][j][i][4]*rho_i[k+1][j][i]- 
-								2.0*u[k][j][i][4]*rho_i[k][j][i]+
-								u[k-1][j][i][4]*rho_i[k-1][j][i])-
-						tz2*((c1*u[k+1][j][i][4]- 
-									c2*square[k+1][j][i])*wp1-
-								(c1*u[k-1][j][i][4]- 
-								 c2*square[k-1][j][i])*wm1);
-				}
+	cilk_for(int k=1; k<=gp2-2; k++){
+		int i, j, m; double rho_inv, uijk, up1, um1, vijk, vp1, vm1, wijk, wp1, wm1;
+		for(j=1; j<=grid_points[1]-2; j++){
+			for(i=1; i<=grid_points[0]-2; i++){
+				wijk=ws[k][j][i];
+				wp1=ws[k+1][j][i];
+				wm1=ws[k-1][j][i];
+				rhs[k][j][i][0]=rhs[k][j][i][0]+dz1tz1* 
+					(u[k+1][j][i][0]-2.0*u[k][j][i][0]+ 
+					 u[k-1][j][i][0])-
+					tz2*(u[k+1][j][i][3]-u[k-1][j][i][3]);
+				rhs[k][j][i][1]=rhs[k][j][i][1]+dz2tz1* 
+					(u[k+1][j][i][1]-2.0*u[k][j][i][1]+ 
+					 u[k-1][j][i][1])+
+					zzcon2*(us[k+1][j][i]-2.0*us[k][j][i]+ 
+							us[k-1][j][i])-
+					tz2*(u[k+1][j][i][1]*wp1- 
+							u[k-1][j][i][1]*wm1);
+				rhs[k][j][i][2]=rhs[k][j][i][2]+dz3tz1* 
+					(u[k+1][j][i][2]-2.0*u[k][j][i][2]+ 
+					 u[k-1][j][i][2])+
+					zzcon2*(vs[k+1][j][i]-2.0*vs[k][j][i]+ 
+							vs[k-1][j][i])-
+					tz2*(u[k+1][j][i][2]*wp1- 
+							u[k-1][j][i][2]*wm1);
+				rhs[k][j][i][3]=rhs[k][j][i][3]+dz4tz1* 
+					(u[k+1][j][i][3]-2.0*u[k][j][i][3]+ 
+					 u[k-1][j][i][3])+
+					zzcon2*con43*(wp1-2.0*wijk+wm1)-
+					tz2*(u[k+1][j][i][3]*wp1- 
+							u[k-1][j][i][3]*wm1+
+							(u[k+1][j][i][4]-square[k+1][j][i]- 
+							 u[k-1][j][i][4]+square[k-1][j][i])
+							*c2);
+				rhs[k][j][i][4]=rhs[k][j][i][4]+dz5tz1* 
+					(u[k+1][j][i][4]-2.0*u[k][j][i][4]+ 
+					 u[k-1][j][i][4])+
+					zzcon3*(qs[k+1][j][i]-2.0*qs[k][j][i]+ 
+							qs[k-1][j][i])+
+					zzcon4*(wp1*wp1-2.0*wijk*wijk+ 
+							wm1*wm1)+
+					zzcon5*(u[k+1][j][i][4]*rho_i[k+1][j][i]- 
+							2.0*u[k][j][i][4]*rho_i[k][j][i]+
+							u[k-1][j][i][4]*rho_i[k-1][j][i])-
+					tz2*((c1*u[k+1][j][i][4]- 
+								c2*square[k+1][j][i])*wp1-
+							(c1*u[k-1][j][i][4]- 
+							 c2*square[k-1][j][i])*wm1);
 			}
 		}
-	});
+	}
 	/*
 	 * ---------------------------------------------------------------------
 	 * add fourth order zeta-direction dissipation                
 	 * ---------------------------------------------------------------------
 	 */
 	k=1;
-	tbb::parallel_for(tbb::blocked_range<size_t>(1,grid_points[1]-1),[&](const tbb::blocked_range<size_t>& r){
-    	int j, i, m;
-    	
-		for(j=r.begin(); j!=r.end(); j++){
+	cilk_for(int j=1; j<=gp1-2; j++){
+		int i, m; /* k is set before the loop */
+		for(i=1; i<=grid_points[0]-2; i++){
+			for(m=0; m<5; m++){
+				rhs[k][j][i][m]=rhs[k][j][i][m]-dssp* 
+					(5.0*u[k][j][i][m]-4.0*u[k+1][j][i][m]+
+					 u[k+2][j][i][m]);
+			}
+		}
+	}
+	k=2;
+	cilk_for(int j=1; j<=gp1-2; j++){
+		int i, m; /* k is set before the loop */
+		for(i=1; i<=grid_points[0]-2; i++){
+			for(m=0; m<5; m++){
+				rhs[k][j][i][m]=rhs[k][j][i][m]-dssp* 
+					(-4.0*u[k-1][j][i][m]+6.0*u[k][j][i][m]-
+					 4.0*u[k+1][j][i][m]+u[k+2][j][i][m]);
+			}
+		}
+	}
+	cilk_for(int k=3; k<=gp2-4; k++){
+		int i, j, m; double rho_inv, uijk, up1, um1, vijk, vp1, vm1, wijk, wp1, wm1;
+		for(j=1; j<=grid_points[1]-2; j++){
 			for(i=1; i<=grid_points[0]-2; i++){
 				for(m=0; m<5; m++){
 					rhs[k][j][i][m]=rhs[k][j][i][m]-dssp* 
-						(5.0*u[k][j][i][m]-4.0*u[k+1][j][i][m]+
+						(u[k-2][j][i][m]-4.0*u[k-1][j][i][m]+ 
+						 6.0*u[k][j][i][m]-4.0*u[k+1][j][i][m]+ 
 						 u[k+2][j][i][m]);
 				}
 			}
 		}
-	});
-	k=2;
-	tbb::parallel_for(tbb::blocked_range<size_t>(1,grid_points[1]-1),[&](const tbb::blocked_range<size_t>& r){
-    	int j, i, m;
-    	
-		for(j=r.begin(); j!=r.end(); j++){
-			for(i=1; i<=grid_points[0]-2; i++){
-				for(m=0; m<5; m++){
-					rhs[k][j][i][m]=rhs[k][j][i][m]-dssp* 
-						(-4.0*u[k-1][j][i][m]+6.0*u[k][j][i][m]-
-						 4.0*u[k+1][j][i][m]+u[k+2][j][i][m]);
-				}
-			}
-		}
-	});
-	tbb::parallel_for(tbb::blocked_range<size_t>(3,grid_points[2]-3),[&](const tbb::blocked_range<size_t>& r){
-    	int k, j, i, m;
-    	
-		for(k=r.begin(); k!=r.end(); k++){
-			for(j=1; j<=grid_points[1]-2; j++){
-				for(i=1; i<=grid_points[0]-2; i++){
-					for(m=0; m<5; m++){
-						rhs[k][j][i][m]=rhs[k][j][i][m]-dssp* 
-							(u[k-2][j][i][m]-4.0*u[k-1][j][i][m]+ 
-							 6.0*u[k][j][i][m]-4.0*u[k+1][j][i][m]+ 
-							 u[k+2][j][i][m]);
-					}
-				}
-			}
-		}
-	});
+	}
 	k=grid_points[2]-3;
-	tbb::parallel_for(tbb::blocked_range<size_t>(1,grid_points[1]-1),[&](const tbb::blocked_range<size_t>& r){
-    	int j, i, m;
-    	
-		for(j=r.begin(); j!=r.end(); j++){
-			for(i=1; i<=grid_points[0]-2; i++){
-				for(m=0; m<5; m++){
-					rhs[k][j][i][m]=rhs[k][j][i][m]-dssp*
-						(u[k-2][j][i][m]-4.0*u[k-1][j][i][m]+ 
-						 6.0*u[k][j][i][m]-4.0*u[k+1][j][i][m]);
-				}
+	cilk_for(int j=1; j<=gp1-2; j++){
+		int i, m; /* k is set before the loop */
+		for(i=1; i<=grid_points[0]-2; i++){
+			for(m=0; m<5; m++){
+				rhs[k][j][i][m]=rhs[k][j][i][m]-dssp*
+					(u[k-2][j][i][m]-4.0*u[k-1][j][i][m]+ 
+					 6.0*u[k][j][i][m]-4.0*u[k+1][j][i][m]);
 			}
 		}
-	});
+	}
 	k=grid_points[2]-2;
-	tbb::parallel_for(tbb::blocked_range<size_t>(1,grid_points[1]-1),[&](const tbb::blocked_range<size_t>& r){
-    	int j, i, m;
-    	
-		for(j=r.begin(); j!=r.end(); j++){
+	cilk_for(int j=1; j<=gp1-2; j++){
+		int i, m; /* k is set before the loop */
+		for(i=1; i<=grid_points[0]-2; i++){
+			for(m=0; m<5; m++){
+				rhs[k][j][i][m]=rhs[k][j][i][m]-dssp*
+					(u[k-2][j][i][m]-4.*u[k-1][j][i][m]+
+					 5.*u[k][j][i][m]);
+			}
+		}
+	}
+	if(timeron){timer_stop(T_RHSZ);}
+	cilk_for(int k=1; k<=gp2-2; k++){
+		int i, j, m; double rho_inv, uijk, up1, um1, vijk, vp1, vm1, wijk, wp1, wm1;
+		for(j=1; j<=grid_points[1]-2; j++){
 			for(i=1; i<=grid_points[0]-2; i++){
 				for(m=0; m<5; m++){
-					rhs[k][j][i][m]=rhs[k][j][i][m]-dssp*
-						(u[k-2][j][i][m]-4.*u[k-1][j][i][m]+
-						 5.*u[k][j][i][m]);
+					rhs[k][j][i][m]=rhs[k][j][i][m]*dt;
 				}
 			}
 		}
-	});
-	if(timeron){timer_stop(T_RHSZ);}
-	tbb::parallel_for(tbb::blocked_range<size_t>(1,grid_points[2]-1),[&](const tbb::blocked_range<size_t>& r){
-    	int k, j, i, m;
-    	
-		for(k=r.begin(); k!=r.end(); k++){
-			for(j=1; j<=grid_points[1]-2; j++){
-				for(i=1; i<=grid_points[0]-2; i++){
-					for(m=0; m<5; m++){
-						rhs[k][j][i][m]=rhs[k][j][i][m]*dt;
-					}
-				}
-			}
-		}
-	});
+	}
 	if(timeron){timer_stop(T_RHS);}
 }
 
@@ -1504,6 +1482,9 @@ void exact_solution(double xi, double eta, double zeta, double dtemp[5]){
 void initialize(){
 	int i, j, k, m, ix, iy, iz;
 	double xi, eta, zeta, Pface[2][3][5], Pxi, Peta, Pzeta, temp[5];
+	/* loop bounds in locals: with a global in the bound, the compiler
+	   spawns one task per iteration instead of splitting the loop */
+	const int gp0=grid_points[0], gp1=grid_points[1], gp2=grid_points[2];
 	/* 
 	 * ---------------------------------------------------------------------
 	 * later (in compute_rhs) we compute 1/u for every element. a few of 
@@ -1512,57 +1493,48 @@ void initialize(){
 	 * values are nonzero by initializing the whole thing here. 
 	 * ---------------------------------------------------------------------
 	 */
-	tbb::parallel_for(tbb::blocked_range<size_t>(0,grid_points[2]),[&](const tbb::blocked_range<size_t>& r){
-    	int k, j, i, m;
-
-		for(k=r.begin(); k!=r.end(); k++){
-			for(j=0; j<=grid_points[1]-1; j++){
-				for(i=0; i<=grid_points[0]-1; i++){
-					for(m=0; m<5; m++){
-						u[k][j][i][m]=1.0;
-					}
+	cilk_for(int k=0; k<=gp2-1; k++){
+		int i, j, m;
+		for(j=0; j<=grid_points[1]-1; j++){
+			for(i=0; i<=grid_points[0]-1; i++){
+				for(m=0; m<5; m++){
+					u[k][j][i][m]=1.0;
 				}
 			}
 		}
-	});
+	}
 	/* 
 	 * ---------------------------------------------------------------------
 	 * first store the "interpolated" values everywhere on the grid    
 	 * ---------------------------------------------------------------------
 	 */
-	tbb::parallel_for(tbb::blocked_range<size_t>(0,grid_points[2]),[&](const tbb::blocked_range<size_t>& r){
-	    double xi, eta, zeta;
-    	double Pxi, Peta, Pzeta;
-  		int k, i, j, ix, iy, iz, m;
-    	double Pface[2][3][5];
-
-		for(k=r.begin(); k!=r.end();k++) {
-			zeta=(double)(k)* dnzm1;
-			for(j=0; j<=grid_points[1]-1; j++){
-				eta=(double)(j)*dnym1;
-				for(i=0; i<=grid_points[0]-1; i++){
-					xi=(double)(i)*dnxm1;
-					for(ix=0; ix<2; ix++){
-						exact_solution((double)ix, eta, zeta, &Pface[ix][0][0]);
-					}
-					for(iy=0; iy<2; iy++){
-						exact_solution(xi, (double)iy , zeta, &Pface[iy][1][0]);
-					}
-					for(iz=0; iz<2; iz++){
-						exact_solution(xi, eta, (double)iz, &Pface[iz][2][0]);
-					}
-					for(m=0; m<5; m++){
-						Pxi=xi*Pface[1][0][m]+(1.0-xi)*Pface[0][0][m];
-						Peta=eta*Pface[1][1][m]+(1.0-eta)*Pface[0][1][m];
-						Pzeta=zeta*Pface[1][2][m]+(1.0-zeta)*Pface[0][2][m];
-						u[k][j][i][m]=Pxi+Peta+Pzeta- 
-							Pxi*Peta-Pxi*Pzeta-Peta*Pzeta+ 
-							Pxi*Peta*Pzeta;
-					}
+	cilk_for(int k=0; k<=gp2-1; k++){
+		int i, j, m, ix, iy, iz; double xi, eta, zeta, Pface[2][3][5], Pxi, Peta, Pzeta;
+		zeta=(double)(k)* dnzm1;
+		for(j=0; j<=grid_points[1]-1; j++){
+			eta=(double)(j)*dnym1;
+			for(i=0; i<=grid_points[0]-1; i++){
+				xi=(double)(i)*dnxm1;
+				for(ix=0; ix<2; ix++){
+					exact_solution((double)ix, eta, zeta, &Pface[ix][0][0]);
+				}
+				for(iy=0; iy<2; iy++){
+					exact_solution(xi, (double)iy , zeta, &Pface[iy][1][0]);
+				}
+				for(iz=0; iz<2; iz++){
+					exact_solution(xi, eta, (double)iz, &Pface[iz][2][0]);
+				}
+				for(m=0; m<5; m++){
+					Pxi=xi*Pface[1][0][m]+(1.0-xi)*Pface[0][0][m];
+					Peta=eta*Pface[1][1][m]+(1.0-eta)*Pface[0][1][m];
+					Pzeta=zeta*Pface[1][2][m]+(1.0-zeta)*Pface[0][2][m];
+					u[k][j][i][m]=Pxi+Peta+Pzeta- 
+						Pxi*Peta-Pxi*Pzeta-Peta*Pzeta+ 
+						Pxi*Peta*Pzeta;
 				}
 			}
 		}
-	});
+	}
 	/* 
 	 * ---------------------------------------------------------------------
 	 * now store the exact values on the boundaries        
@@ -1572,21 +1544,17 @@ void initialize(){
 	 */
 	i=0;
 	xi=0.0;
-	tbb::parallel_for(tbb::blocked_range<size_t>(0,grid_points[2]),[&](const tbb::blocked_range<size_t>& r){
-    	int k, j, m;
-		double zeta, eta, temp[5];
-
-		for(k=r.begin(); k!=r.end(); k++){
-			zeta=(double)(k)*dnzm1;
-			for(j=0; j<=grid_points[1]-1; j++){
-				eta=(double)(j)*dnym1;
-				exact_solution(xi, eta, zeta, temp);
-				for(m=0; m<5; m++){
-					u[k][j][i][m]=temp[m];
-				}
+	cilk_for(int k=0; k<=gp2-1; k++){
+		int j, m; double eta, zeta, temp[5]; /* i, xi are set before the loop */
+		zeta=(double)(k)*dnzm1;
+		for(j=0; j<=grid_points[1]-1; j++){
+			eta=(double)(j)*dnym1;
+			exact_solution(xi, eta, zeta, temp);
+			for(m=0; m<5; m++){
+				u[k][j][i][m]=temp[m];
 			}
 		}
-	});
+	}
 	/* 
 	 * ---------------------------------------------------------------------
 	 * east face                                                      
@@ -1594,21 +1562,17 @@ void initialize(){
 	 */
 	i=grid_points[0]-1;
 	xi=1.0;
-	tbb::parallel_for(tbb::blocked_range<size_t>(0,grid_points[2]),[&](const tbb::blocked_range<size_t>& r){
-    	int k, j, m;
-		double zeta, eta, temp[5];
-
-		for(k=r.begin(); k!=r.end(); k++){
-			zeta=(double)(k)*dnzm1;
-			for(j=0; j<=grid_points[1]-1; j++){
-				eta=(double)(j)*dnym1;
-				exact_solution(xi, eta, zeta, temp);
-				for(m=0; m<5; m++){
-					u[k][j][i][m]=temp[m];
-				}
+	cilk_for(int k=0; k<=gp2-1; k++){
+		int j, m; double eta, zeta, temp[5]; /* i, xi are set before the loop */
+		zeta=(double)(k)*dnzm1;
+		for(j=0; j<=grid_points[1]-1; j++){
+			eta=(double)(j)*dnym1;
+			exact_solution(xi, eta, zeta, temp);
+			for(m=0; m<5; m++){
+				u[k][j][i][m]=temp[m];
 			}
 		}
-	});
+	}
 	/* 
 	 * ---------------------------------------------------------------------
 	 * south face                                                 
@@ -1616,21 +1580,17 @@ void initialize(){
 	 */
 	j=0;
 	eta=0.0;
-	tbb::parallel_for(tbb::blocked_range<size_t>(0,grid_points[2]),[&](const tbb::blocked_range<size_t>& r){
-    	int k, i, m;
-		double zeta, xi, temp[5];
-
-		for(k=r.begin(); k!=r.end(); k++){
-			zeta=(double)(k)*dnzm1;
-			for(i=0; i<=grid_points[0]-1; i++){
-				xi=(double)(i)*dnxm1;
-				exact_solution(xi, eta, zeta, temp);
-				for(m=0; m<5; m++){
-					u[k][j][i][m]=temp[m];
-				}
+	cilk_for(int k=0; k<=gp2-1; k++){
+		int i, m; double xi, zeta, temp[5]; /* j, eta are set before the loop */
+		zeta=(double)(k)*dnzm1;
+		for(i=0; i<=grid_points[0]-1; i++){
+			xi=(double)(i)*dnxm1;
+			exact_solution(xi, eta, zeta, temp);
+			for(m=0; m<5; m++){
+				u[k][j][i][m]=temp[m];
 			}
 		}
-	});
+	}
 	/* 
 	 * ---------------------------------------------------------------------
 	 * north face                                    
@@ -1638,21 +1598,17 @@ void initialize(){
 	 */
 	j=grid_points[1]-1;
 	eta=1.0;
-	tbb::parallel_for(tbb::blocked_range<size_t>(0,grid_points[2]),[&](const tbb::blocked_range<size_t>& r){
-    	int k, i, m;
-		double zeta, xi, temp[5];
-
-		for(k=r.begin(); k!=r.end(); k++){
-			zeta=(double)(k)*dnzm1;
-			for(i=0; i<=grid_points[0]-1; i++){
-				xi=(double)(i)*dnxm1;
-				exact_solution(xi, eta, zeta, temp);
-				for(m=0; m<5; m++){
-					u[k][j][i][m]=temp[m];
-				}
+	cilk_for(int k=0; k<=gp2-1; k++){
+		int i, m; double xi, zeta, temp[5]; /* j, eta are set before the loop */
+		zeta=(double)(k)*dnzm1;
+		for(i=0; i<=grid_points[0]-1; i++){
+			xi=(double)(i)*dnxm1;
+			exact_solution(xi, eta, zeta, temp);
+			for(m=0; m<5; m++){
+				u[k][j][i][m]=temp[m];
 			}
 		}
-	});
+	}
 	/* 
 	 * ---------------------------------------------------------------------
 	 * bottom face                                       
@@ -1660,21 +1616,17 @@ void initialize(){
 	 */
 	k=0;
 	zeta=0.0;
-	tbb::parallel_for(tbb::blocked_range<size_t>(0,grid_points[1]),[&](const tbb::blocked_range<size_t>& r){
-    	int j, i, m;
-		double eta, xi, temp[5];
-
-		for(j=r.begin(); j!=r.end(); j++){
-			eta=(double)(j)*dnym1;
-			for(i=0; i<=grid_points[0]-1; i++){
-				xi=(double)(i)*dnxm1;
-				exact_solution(xi, eta, zeta, temp);
-				for(m=0; m<5; m++){
-					u[k][j][i][m]=temp[m];
-				}
+	cilk_for(int j=0; j<=gp1-1; j++){
+		int i, m; double xi, eta, temp[5]; /* k, zeta are set before the loop */
+		eta=(double)(j)*dnym1;
+		for(i=0; i<=grid_points[0]-1; i++){
+			xi=(double)(i)*dnxm1;
+			exact_solution(xi, eta, zeta, temp);
+			for(m=0; m<5; m++){
+				u[k][j][i][m]=temp[m];
 			}
 		}
-	});
+	}
 	/* 
 	 * ---------------------------------------------------------------------
 	 * top face     
@@ -1682,21 +1634,17 @@ void initialize(){
 	 */
 	k=grid_points[2]-1;
 	zeta=1.0;
-	tbb::parallel_for(tbb::blocked_range<size_t>(0,grid_points[1]),[&](const tbb::blocked_range<size_t>& r){
-    	int j, i, m;
-		double eta, xi, temp[5];
-
-		for(j=r.begin(); j!=r.end(); j++){
-			eta=(double)(j)*dnym1;
-			for(i=0; i<=grid_points[0]-1; i++){
-				xi=(double)(i)*dnxm1;
-				exact_solution(xi, eta, zeta, temp);
-				for(m=0; m<5; m++){
-					u[k][j][i][m]=temp[m];
-				}
+	cilk_for(int j=0; j<=gp1-1; j++){
+		int i, m; double xi, eta, temp[5]; /* k, zeta are set before the loop */
+		eta=(double)(j)*dnym1;
+		for(i=0; i<=grid_points[0]-1; i++){
+			xi=(double)(i)*dnxm1;
+			exact_solution(xi, eta, zeta, temp);
+			for(m=0; m<5; m++){
+				u[k][j][i][m]=temp[m];
 			}
 		}
-	});
+	}
 }
 
 void lhsinit(double lhs[][3][5][5], int size){
@@ -2438,307 +2386,307 @@ void x_solve(){
 	 * determine a (labeled f) and n jacobians
 	 * ---------------------------------------------------------------------
 	 */
-	tbb::parallel_for(tbb::blocked_range<size_t>(1,grid_points[2]-1),[&](const tbb::blocked_range<size_t>& r){
-	    double fjac[PROBLEM_SIZE+1][5][5];
-		double njac[PROBLEM_SIZE+1][5][5];
-		double lhs[PROBLEM_SIZE+1][3][5][5];
-    	double tmp1, tmp2, tmp3;
-    	int i, j, k, m, n;
-
-		for(k=r.begin(); k!=r.end(); k++){
-			for(j=1; j<=grid_points[1]-2; j++){
-				for(i=0; i<=isize; i++){
-					tmp1=rho_i[k][j][i];
-					tmp2=tmp1*tmp1;
-					tmp3=tmp1*tmp2;
-					fjac[i][0][0]=0.0;
-					fjac[i][1][0]=1.0;
-					fjac[i][2][0]=0.0;
-					fjac[i][3][0]=0.0;
-					fjac[i][4][0]=0.0;
-					fjac[i][0][1]=-(u[k][j][i][1]*tmp2*u[k][j][i][1])+c2*qs[k][j][i];
-					fjac[i][1][1]=(2.0-c2)*(u[k][j][i][1]/u[k][j][i][0]);
-					fjac[i][2][1]=-c2*(u[k][j][i][2]*tmp1);
-					fjac[i][3][1]=-c2*(u[k][j][i][3]*tmp1);
-					fjac[i][4][1]=c2;
-					fjac[i][0][2]=-(u[k][j][i][1]*u[k][j][i][2])*tmp2;
-					fjac[i][1][2]=u[k][j][i][2]*tmp1;
-					fjac[i][2][2]=u[k][j][i][1]*tmp1;
-					fjac[i][3][2]=0.0;
-					fjac[i][4][2]=0.0;
-					fjac[i][0][3]=-(u[k][j][i][1]*u[k][j][i][3])*tmp2;
-					fjac[i][1][3]=u[k][j][i][3]*tmp1;
-					fjac[i][2][3]=0.0;
-					fjac[i][3][3]=u[k][j][i][1]*tmp1;
-					fjac[i][4][3]=0.0;
-					fjac[i][0][4]=(c2*2.0*square[k][j][i]-c1*u[k][j][i][4])*(u[k][j][i][1]*tmp2);
-					fjac[i][1][4]=c1*u[k][j][i][4]*tmp1-c2*(u[k][j][i][1]*u[k][j][i][1]*tmp2+qs[k][j][i]);
-					fjac[i][2][4]=-c2*(u[k][j][i][2]*u[k][j][i][1])*tmp2;
-					fjac[i][3][4]=-c2*(u[k][j][i][3]*u[k][j][i][1])*tmp2;
-					fjac[i][4][4]=c1*(u[k][j][i][1]*tmp1);
-					njac[i][0][0]=0.0;
-					njac[i][1][0]=0.0;
-					njac[i][2][0]=0.0;
-					njac[i][3][0]=0.0;
-					njac[i][4][0]=0.0;
-					njac[i][0][1]=-con43*c3c4*tmp2*u[k][j][i][1];
-					njac[i][1][1]=con43*c3c4*tmp1;
-					njac[i][2][1]=0.0;
-					njac[i][3][1]=0.0;
-					njac[i][4][1]=0.0;
-					njac[i][0][2]=-c3c4*tmp2*u[k][j][i][2];
-					njac[i][1][2]=0.0;
-					njac[i][2][2]=c3c4*tmp1;
-					njac[i][3][2]=0.0;
-					njac[i][4][2]=0.0;
-					njac[i][0][3]=-c3c4*tmp2*u[k][j][i][3];
-					njac[i][1][3]=0.0;
-					njac[i][2][3]=0.0;
-					njac[i][3][3]=c3c4*tmp1;
-					njac[i][4][3]=0.0;
-					njac[i][0][4]=-(con43*c3c4-c1345)*tmp3*(u[k][j][i][1]*u[k][j][i][1])
-						-(c3c4-c1345)*tmp3*(u[k][j][i][2]*u[k][j][i][2])
-						-(c3c4-c1345)*tmp3*(u[k][j][i][3]*u[k][j][i][3])
-						-c1345*tmp2*u[k][j][i][4];
-					njac[i][1][4]=(con43*c3c4-c1345)*tmp2*u[k][j][i][1];
-					njac[i][2][4]=(c3c4-c1345)*tmp2*u[k][j][i][2];
-					njac[i][3][4]=(c3c4-c1345)*tmp2*u[k][j][i][3];
-					njac[i][4][4]=(c1345)*tmp1;
-				}
+	npb_cilk::for_blocks(1, grid_points[2]-1, [&](long kb, long ke){
+		solve_scratch sc;
+		double (*fjac)[5][5] = sc.fjac;
+		double (*njac)[5][5] = sc.njac;
+		double (*lhs)[3][5][5] = sc.lhs;
+		double tmp1, tmp2, tmp3;
+		int i, j, k, m, n;
+	for(k=kb; k<ke; k++){
+		for(j=1; j<=grid_points[1]-2; j++){
+			for(i=0; i<=isize; i++){
+				tmp1=rho_i[k][j][i];
+				tmp2=tmp1*tmp1;
+				tmp3=tmp1*tmp2;
+				fjac[i][0][0]=0.0;
+				fjac[i][1][0]=1.0;
+				fjac[i][2][0]=0.0;
+				fjac[i][3][0]=0.0;
+				fjac[i][4][0]=0.0;
+				fjac[i][0][1]=-(u[k][j][i][1]*tmp2*u[k][j][i][1])+c2*qs[k][j][i];
+				fjac[i][1][1]=(2.0-c2)*(u[k][j][i][1]/u[k][j][i][0]);
+				fjac[i][2][1]=-c2*(u[k][j][i][2]*tmp1);
+				fjac[i][3][1]=-c2*(u[k][j][i][3]*tmp1);
+				fjac[i][4][1]=c2;
+				fjac[i][0][2]=-(u[k][j][i][1]*u[k][j][i][2])*tmp2;
+				fjac[i][1][2]=u[k][j][i][2]*tmp1;
+				fjac[i][2][2]=u[k][j][i][1]*tmp1;
+				fjac[i][3][2]=0.0;
+				fjac[i][4][2]=0.0;
+				fjac[i][0][3]=-(u[k][j][i][1]*u[k][j][i][3])*tmp2;
+				fjac[i][1][3]=u[k][j][i][3]*tmp1;
+				fjac[i][2][3]=0.0;
+				fjac[i][3][3]=u[k][j][i][1]*tmp1;
+				fjac[i][4][3]=0.0;
+				fjac[i][0][4]=(c2*2.0*square[k][j][i]-c1*u[k][j][i][4])*(u[k][j][i][1]*tmp2);
+				fjac[i][1][4]=c1*u[k][j][i][4]*tmp1-c2*(u[k][j][i][1]*u[k][j][i][1]*tmp2+qs[k][j][i]);
+				fjac[i][2][4]=-c2*(u[k][j][i][2]*u[k][j][i][1])*tmp2;
+				fjac[i][3][4]=-c2*(u[k][j][i][3]*u[k][j][i][1])*tmp2;
+				fjac[i][4][4]=c1*(u[k][j][i][1]*tmp1);
+				njac[i][0][0]=0.0;
+				njac[i][1][0]=0.0;
+				njac[i][2][0]=0.0;
+				njac[i][3][0]=0.0;
+				njac[i][4][0]=0.0;
+				njac[i][0][1]=-con43*c3c4*tmp2*u[k][j][i][1];
+				njac[i][1][1]=con43*c3c4*tmp1;
+				njac[i][2][1]=0.0;
+				njac[i][3][1]=0.0;
+				njac[i][4][1]=0.0;
+				njac[i][0][2]=-c3c4*tmp2*u[k][j][i][2];
+				njac[i][1][2]=0.0;
+				njac[i][2][2]=c3c4*tmp1;
+				njac[i][3][2]=0.0;
+				njac[i][4][2]=0.0;
+				njac[i][0][3]=-c3c4*tmp2*u[k][j][i][3];
+				njac[i][1][3]=0.0;
+				njac[i][2][3]=0.0;
+				njac[i][3][3]=c3c4*tmp1;
+				njac[i][4][3]=0.0;
+				njac[i][0][4]=-(con43*c3c4-c1345)*tmp3*(u[k][j][i][1]*u[k][j][i][1])
+					-(c3c4-c1345)*tmp3*(u[k][j][i][2]*u[k][j][i][2])
+					-(c3c4-c1345)*tmp3*(u[k][j][i][3]*u[k][j][i][3])
+					-c1345*tmp2*u[k][j][i][4];
+				njac[i][1][4]=(con43*c3c4-c1345)*tmp2*u[k][j][i][1];
+				njac[i][2][4]=(c3c4-c1345)*tmp2*u[k][j][i][2];
+				njac[i][3][4]=(c3c4-c1345)*tmp2*u[k][j][i][3];
+				njac[i][4][4]=(c1345)*tmp1;
+			}
+			/*
+			 * ---------------------------------------------------------------------
+			 * now jacobians set, so form left hand side in x direction
+			 * ---------------------------------------------------------------------
+			 */
+			lhsinit(lhs, isize);
+			for(i=1; i<=isize-1; i++){
+				tmp1=dt*tx1;
+				tmp2=dt*tx2;
+				lhs[i][AA][0][0]=-tmp2*fjac[i-1][0][0]
+					-tmp1*njac[i-1][0][0]
+					-tmp1*dx1; 
+				lhs[i][AA][1][0]=-tmp2*fjac[i-1][1][0]
+					-tmp1*njac[i-1][1][0];
+				lhs[i][AA][2][0]=-tmp2*fjac[i-1][2][0]
+					-tmp1*njac[i-1][2][0];
+				lhs[i][AA][3][0]=-tmp2*fjac[i-1][3][0]
+					-tmp1*njac[i-1][3][0];
+				lhs[i][AA][4][0]=-tmp2*fjac[i-1][4][0]
+					-tmp1*njac[i-1][4][0];
+				lhs[i][AA][0][1]=-tmp2*fjac[i-1][0][1]
+					-tmp1*njac[i-1][0][1];
+				lhs[i][AA][1][1]=-tmp2*fjac[i-1][1][1]
+					-tmp1*njac[i-1][1][1]
+					-tmp1*dx2;
+				lhs[i][AA][2][1]=-tmp2*fjac[i-1][2][1]
+					-tmp1*njac[i-1][2][1];
+				lhs[i][AA][3][1]=-tmp2*fjac[i-1][3][1]
+					-tmp1*njac[i-1][3][1];
+				lhs[i][AA][4][1]=-tmp2*fjac[i-1][4][1]
+					-tmp1*njac[i-1][4][1];
+				lhs[i][AA][0][2]=-tmp2*fjac[i-1][0][2]
+					-tmp1*njac[i-1][0][2];
+				lhs[i][AA][1][2]=-tmp2*fjac[i-1][1][2]
+					-tmp1*njac[i-1][1][2];
+				lhs[i][AA][2][2]=-tmp2*fjac[i-1][2][2]
+					-tmp1*njac[i-1][2][2]
+					-tmp1*dx3;
+				lhs[i][AA][3][2]=-tmp2*fjac[i-1][3][2]
+					-tmp1*njac[i-1][3][2];
+				lhs[i][AA][4][2]=-tmp2*fjac[i-1][4][2]
+					-tmp1*njac[i-1][4][2];
+				lhs[i][AA][0][3]=-tmp2*fjac[i-1][0][3]
+					-tmp1*njac[i-1][0][3];
+				lhs[i][AA][1][3]=-tmp2*fjac[i-1][1][3]
+					-tmp1*njac[i-1][1][3];
+				lhs[i][AA][2][3]=-tmp2*fjac[i-1][2][3]
+					-tmp1*njac[i-1][2][3];
+				lhs[i][AA][3][3]=-tmp2*fjac[i-1][3][3]
+					-tmp1*njac[i-1][3][3]
+					-tmp1*dx4;
+				lhs[i][AA][4][3]=-tmp2*fjac[i-1][4][3]
+					-tmp1*njac[i-1][4][3];
+				lhs[i][AA][0][4]=-tmp2*fjac[i-1][0][4]
+					-tmp1*njac[i-1][0][4];
+				lhs[i][AA][1][4]=-tmp2*fjac[i-1][1][4]
+					-tmp1*njac[i-1][1][4];
+				lhs[i][AA][2][4]=-tmp2*fjac[i-1][2][4]
+					-tmp1*njac[i-1][2][4];
+				lhs[i][AA][3][4]=-tmp2*fjac[i-1][3][4]
+					-tmp1*njac[i-1][3][4];
+				lhs[i][AA][4][4]=-tmp2*fjac[i-1][4][4]
+					-tmp1*njac[i-1][4][4]
+					-tmp1*dx5;
+				lhs[i][BB][0][0]=1.0
+					+tmp1*2.0*njac[i][0][0]
+					+tmp1*2.0*dx1;
+				lhs[i][BB][1][0]=tmp1*2.0*njac[i][1][0];
+				lhs[i][BB][2][0]=tmp1*2.0*njac[i][2][0];
+				lhs[i][BB][3][0]=tmp1*2.0*njac[i][3][0];
+				lhs[i][BB][4][0]=tmp1*2.0*njac[i][4][0];
+				lhs[i][BB][0][1]=tmp1*2.0*njac[i][0][1];
+				lhs[i][BB][1][1]=1.0
+					+tmp1*2.0*njac[i][1][1]
+					+tmp1*2.0*dx2;
+				lhs[i][BB][2][1]=tmp1*2.0*njac[i][2][1];
+				lhs[i][BB][3][1]=tmp1*2.0*njac[i][3][1];
+				lhs[i][BB][4][1]=tmp1*2.0*njac[i][4][1];
+				lhs[i][BB][0][2]=tmp1*2.0*njac[i][0][2];
+				lhs[i][BB][1][2]=tmp1*2.0*njac[i][1][2];
+				lhs[i][BB][2][2]=1.0
+					+tmp1*2.0*njac[i][2][2]
+					+tmp1*2.0*dx3;
+				lhs[i][BB][3][2]=tmp1*2.0*njac[i][3][2];
+				lhs[i][BB][4][2]=tmp1*2.0*njac[i][4][2];
+				lhs[i][BB][0][3]=tmp1*2.0*njac[i][0][3];
+				lhs[i][BB][1][3]=tmp1*2.0*njac[i][1][3];
+				lhs[i][BB][2][3]=tmp1*2.0*njac[i][2][3];
+				lhs[i][BB][3][3]=1.0
+					+tmp1*2.0*njac[i][3][3]
+					+tmp1*2.0*dx4;
+				lhs[i][BB][4][3]=tmp1*2.0*njac[i][4][3];
+				lhs[i][BB][0][4]=tmp1*2.0*njac[i][0][4];
+				lhs[i][BB][1][4]=tmp1*2.0*njac[i][1][4];
+				lhs[i][BB][2][4]=tmp1*2.0*njac[i][2][4];
+				lhs[i][BB][3][4]=tmp1*2.0*njac[i][3][4];
+				lhs[i][BB][4][4]=1.0
+					+tmp1*2.0*njac[i][4][4]
+					+tmp1*2.0*dx5;
+				lhs[i][CC][0][0]=tmp2*fjac[i+1][0][0]
+					-tmp1*njac[i+1][0][0]
+					-tmp1*dx1;
+				lhs[i][CC][1][0]=tmp2*fjac[i+1][1][0]
+					-tmp1*njac[i+1][1][0];
+				lhs[i][CC][2][0]=tmp2*fjac[i+1][2][0]
+					-tmp1*njac[i+1][2][0];
+				lhs[i][CC][3][0]=tmp2*fjac[i+1][3][0]
+					-tmp1*njac[i+1][3][0];
+				lhs[i][CC][4][0]=tmp2*fjac[i+1][4][0]
+					-tmp1*njac[i+1][4][0];
+				lhs[i][CC][0][1]=tmp2*fjac[i+1][0][1]
+					-tmp1*njac[i+1][0][1];
+				lhs[i][CC][1][1]=tmp2*fjac[i+1][1][1]
+					-tmp1*njac[i+1][1][1]
+					-tmp1*dx2;
+				lhs[i][CC][2][1]=tmp2*fjac[i+1][2][1]
+					-tmp1*njac[i+1][2][1];
+				lhs[i][CC][3][1]=tmp2*fjac[i+1][3][1]
+					-tmp1*njac[i+1][3][1];
+				lhs[i][CC][4][1]=tmp2*fjac[i+1][4][1]
+					-tmp1*njac[i+1][4][1];
+				lhs[i][CC][0][2]=tmp2*fjac[i+1][0][2]
+					-tmp1*njac[i+1][0][2];
+				lhs[i][CC][1][2]=tmp2*fjac[i+1][1][2]
+					-tmp1*njac[i+1][1][2];
+				lhs[i][CC][2][2]=tmp2*fjac[i+1][2][2]
+					-tmp1*njac[i+1][2][2]
+					-tmp1*dx3;
+				lhs[i][CC][3][2]=tmp2*fjac[i+1][3][2]
+					-tmp1*njac[i+1][3][2];
+				lhs[i][CC][4][2]=tmp2*fjac[i+1][4][2]
+					-tmp1*njac[i+1][4][2];
+				lhs[i][CC][0][3]=tmp2*fjac[i+1][0][3]
+					-tmp1*njac[i+1][0][3];
+				lhs[i][CC][1][3]=tmp2*fjac[i+1][1][3]
+					-tmp1*njac[i+1][1][3];
+				lhs[i][CC][2][3]=tmp2*fjac[i+1][2][3]
+					-tmp1*njac[i+1][2][3];
+				lhs[i][CC][3][3]=tmp2*fjac[i+1][3][3]
+					-tmp1*njac[i+1][3][3]
+					-tmp1*dx4;
+				lhs[i][CC][4][3]=tmp2*fjac[i+1][4][3]
+					-tmp1*njac[i+1][4][3];
+				lhs[i][CC][0][4]=tmp2*fjac[i+1][0][4]
+					-tmp1*njac[i+1][0][4];
+				lhs[i][CC][1][4]=tmp2*fjac[i+1][1][4]
+					-tmp1*njac[i+1][1][4];
+				lhs[i][CC][2][4]=tmp2*fjac[i+1][2][4]
+					-tmp1*njac[i+1][2][4];
+				lhs[i][CC][3][4]=tmp2 * fjac[i+1][3][4]
+					-tmp1*njac[i+1][3][4];
+				lhs[i][CC][4][4]=tmp2*fjac[i+1][4][4]
+					-tmp1*njac[i+1][4][4]
+					-tmp1*dx5;
+			}	
+			/*
+			 * ---------------------------------------------------------------------
+			 * performs guaussian elimination on this cell.
+			 * 
+			 * assumes that unpacking routines for non-first cells 
+			 * preload C' and rhs' from previous cell.
+			 * 
+			 * assumed send happens outside this routine, but that
+			 * c'(IMAX) and rhs'(IMAX) will be sent to next cell
+			 * ---------------------------------------------------------------------
+			 * outer most do loops - sweeping in i direction
+			 * ---------------------------------------------------------------------
+			 * multiply c(0,j,k) by b_inverse and copy back to c
+			 * multiply rhs(0) by b_inverse(0) and copy to rhs
+			 * ---------------------------------------------------------------------
+			 */
+			binvcrhs(lhs[0][BB], lhs[0][CC], rhs[k][j][0]);
+			/*
+			 * ---------------------------------------------------------------------
+			 * begin inner most do loop
+			 * do all the elements of the cell unless last 
+			 * ---------------------------------------------------------------------
+			 */
+			for(i=1; i<=isize-1; i++){
 				/*
-				 * ---------------------------------------------------------------------
-				 * now jacobians set, so form left hand side in x direction
-				 * ---------------------------------------------------------------------
+				 * -------------------------------------------------------------------
+				 * rhs(i) = rhs(i) - A*rhs(i-1)
+				 * -------------------------------------------------------------------
 				 */
-				lhsinit(lhs, isize);
-				for(i=1; i<=isize-1; i++){
-					tmp1=dt*tx1;
-					tmp2=dt*tx2;
-					lhs[i][AA][0][0]=-tmp2*fjac[i-1][0][0]
-						-tmp1*njac[i-1][0][0]
-						-tmp1*dx1; 
-					lhs[i][AA][1][0]=-tmp2*fjac[i-1][1][0]
-						-tmp1*njac[i-1][1][0];
-					lhs[i][AA][2][0]=-tmp2*fjac[i-1][2][0]
-						-tmp1*njac[i-1][2][0];
-					lhs[i][AA][3][0]=-tmp2*fjac[i-1][3][0]
-						-tmp1*njac[i-1][3][0];
-					lhs[i][AA][4][0]=-tmp2*fjac[i-1][4][0]
-						-tmp1*njac[i-1][4][0];
-					lhs[i][AA][0][1]=-tmp2*fjac[i-1][0][1]
-						-tmp1*njac[i-1][0][1];
-					lhs[i][AA][1][1]=-tmp2*fjac[i-1][1][1]
-						-tmp1*njac[i-1][1][1]
-						-tmp1*dx2;
-					lhs[i][AA][2][1]=-tmp2*fjac[i-1][2][1]
-						-tmp1*njac[i-1][2][1];
-					lhs[i][AA][3][1]=-tmp2*fjac[i-1][3][1]
-						-tmp1*njac[i-1][3][1];
-					lhs[i][AA][4][1]=-tmp2*fjac[i-1][4][1]
-						-tmp1*njac[i-1][4][1];
-					lhs[i][AA][0][2]=-tmp2*fjac[i-1][0][2]
-						-tmp1*njac[i-1][0][2];
-					lhs[i][AA][1][2]=-tmp2*fjac[i-1][1][2]
-						-tmp1*njac[i-1][1][2];
-					lhs[i][AA][2][2]=-tmp2*fjac[i-1][2][2]
-						-tmp1*njac[i-1][2][2]
-						-tmp1*dx3;
-					lhs[i][AA][3][2]=-tmp2*fjac[i-1][3][2]
-						-tmp1*njac[i-1][3][2];
-					lhs[i][AA][4][2]=-tmp2*fjac[i-1][4][2]
-						-tmp1*njac[i-1][4][2];
-					lhs[i][AA][0][3]=-tmp2*fjac[i-1][0][3]
-						-tmp1*njac[i-1][0][3];
-					lhs[i][AA][1][3]=-tmp2*fjac[i-1][1][3]
-						-tmp1*njac[i-1][1][3];
-					lhs[i][AA][2][3]=-tmp2*fjac[i-1][2][3]
-						-tmp1*njac[i-1][2][3];
-					lhs[i][AA][3][3]=-tmp2*fjac[i-1][3][3]
-						-tmp1*njac[i-1][3][3]
-						-tmp1*dx4;
-					lhs[i][AA][4][3]=-tmp2*fjac[i-1][4][3]
-						-tmp1*njac[i-1][4][3];
-					lhs[i][AA][0][4]=-tmp2*fjac[i-1][0][4]
-						-tmp1*njac[i-1][0][4];
-					lhs[i][AA][1][4]=-tmp2*fjac[i-1][1][4]
-						-tmp1*njac[i-1][1][4];
-					lhs[i][AA][2][4]=-tmp2*fjac[i-1][2][4]
-						-tmp1*njac[i-1][2][4];
-					lhs[i][AA][3][4]=-tmp2*fjac[i-1][3][4]
-						-tmp1*njac[i-1][3][4];
-					lhs[i][AA][4][4]=-tmp2*fjac[i-1][4][4]
-						-tmp1*njac[i-1][4][4]
-						-tmp1*dx5;
-					lhs[i][BB][0][0]=1.0
-						+tmp1*2.0*njac[i][0][0]
-						+tmp1*2.0*dx1;
-					lhs[i][BB][1][0]=tmp1*2.0*njac[i][1][0];
-					lhs[i][BB][2][0]=tmp1*2.0*njac[i][2][0];
-					lhs[i][BB][3][0]=tmp1*2.0*njac[i][3][0];
-					lhs[i][BB][4][0]=tmp1*2.0*njac[i][4][0];
-					lhs[i][BB][0][1]=tmp1*2.0*njac[i][0][1];
-					lhs[i][BB][1][1]=1.0
-						+tmp1*2.0*njac[i][1][1]
-						+tmp1*2.0*dx2;
-					lhs[i][BB][2][1]=tmp1*2.0*njac[i][2][1];
-					lhs[i][BB][3][1]=tmp1*2.0*njac[i][3][1];
-					lhs[i][BB][4][1]=tmp1*2.0*njac[i][4][1];
-					lhs[i][BB][0][2]=tmp1*2.0*njac[i][0][2];
-					lhs[i][BB][1][2]=tmp1*2.0*njac[i][1][2];
-					lhs[i][BB][2][2]=1.0
-						+tmp1*2.0*njac[i][2][2]
-						+tmp1*2.0*dx3;
-					lhs[i][BB][3][2]=tmp1*2.0*njac[i][3][2];
-					lhs[i][BB][4][2]=tmp1*2.0*njac[i][4][2];
-					lhs[i][BB][0][3]=tmp1*2.0*njac[i][0][3];
-					lhs[i][BB][1][3]=tmp1*2.0*njac[i][1][3];
-					lhs[i][BB][2][3]=tmp1*2.0*njac[i][2][3];
-					lhs[i][BB][3][3]=1.0
-						+tmp1*2.0*njac[i][3][3]
-						+tmp1*2.0*dx4;
-					lhs[i][BB][4][3]=tmp1*2.0*njac[i][4][3];
-					lhs[i][BB][0][4]=tmp1*2.0*njac[i][0][4];
-					lhs[i][BB][1][4]=tmp1*2.0*njac[i][1][4];
-					lhs[i][BB][2][4]=tmp1*2.0*njac[i][2][4];
-					lhs[i][BB][3][4]=tmp1*2.0*njac[i][3][4];
-					lhs[i][BB][4][4]=1.0
-						+tmp1*2.0*njac[i][4][4]
-						+tmp1*2.0*dx5;
-					lhs[i][CC][0][0]=tmp2*fjac[i+1][0][0]
-						-tmp1*njac[i+1][0][0]
-						-tmp1*dx1;
-					lhs[i][CC][1][0]=tmp2*fjac[i+1][1][0]
-						-tmp1*njac[i+1][1][0];
-					lhs[i][CC][2][0]=tmp2*fjac[i+1][2][0]
-						-tmp1*njac[i+1][2][0];
-					lhs[i][CC][3][0]=tmp2*fjac[i+1][3][0]
-						-tmp1*njac[i+1][3][0];
-					lhs[i][CC][4][0]=tmp2*fjac[i+1][4][0]
-						-tmp1*njac[i+1][4][0];
-					lhs[i][CC][0][1]=tmp2*fjac[i+1][0][1]
-						-tmp1*njac[i+1][0][1];
-					lhs[i][CC][1][1]=tmp2*fjac[i+1][1][1]
-						-tmp1*njac[i+1][1][1]
-						-tmp1*dx2;
-					lhs[i][CC][2][1]=tmp2*fjac[i+1][2][1]
-						-tmp1*njac[i+1][2][1];
-					lhs[i][CC][3][1]=tmp2*fjac[i+1][3][1]
-						-tmp1*njac[i+1][3][1];
-					lhs[i][CC][4][1]=tmp2*fjac[i+1][4][1]
-						-tmp1*njac[i+1][4][1];
-					lhs[i][CC][0][2]=tmp2*fjac[i+1][0][2]
-						-tmp1*njac[i+1][0][2];
-					lhs[i][CC][1][2]=tmp2*fjac[i+1][1][2]
-						-tmp1*njac[i+1][1][2];
-					lhs[i][CC][2][2]=tmp2*fjac[i+1][2][2]
-						-tmp1*njac[i+1][2][2]
-						-tmp1*dx3;
-					lhs[i][CC][3][2]=tmp2*fjac[i+1][3][2]
-						-tmp1*njac[i+1][3][2];
-					lhs[i][CC][4][2]=tmp2*fjac[i+1][4][2]
-						-tmp1*njac[i+1][4][2];
-					lhs[i][CC][0][3]=tmp2*fjac[i+1][0][3]
-						-tmp1*njac[i+1][0][3];
-					lhs[i][CC][1][3]=tmp2*fjac[i+1][1][3]
-						-tmp1*njac[i+1][1][3];
-					lhs[i][CC][2][3]=tmp2*fjac[i+1][2][3]
-						-tmp1*njac[i+1][2][3];
-					lhs[i][CC][3][3]=tmp2*fjac[i+1][3][3]
-						-tmp1*njac[i+1][3][3]
-						-tmp1*dx4;
-					lhs[i][CC][4][3]=tmp2*fjac[i+1][4][3]
-						-tmp1*njac[i+1][4][3];
-					lhs[i][CC][0][4]=tmp2*fjac[i+1][0][4]
-						-tmp1*njac[i+1][0][4];
-					lhs[i][CC][1][4]=tmp2*fjac[i+1][1][4]
-						-tmp1*njac[i+1][1][4];
-					lhs[i][CC][2][4]=tmp2*fjac[i+1][2][4]
-						-tmp1*njac[i+1][2][4];
-					lhs[i][CC][3][4]=tmp2 * fjac[i+1][3][4]
-						-tmp1*njac[i+1][3][4];
-					lhs[i][CC][4][4]=tmp2*fjac[i+1][4][4]
-						-tmp1*njac[i+1][4][4]
-						-tmp1*dx5;
-				}	
+				matvec_sub(lhs[i][AA], rhs[k][j][i-1], rhs[k][j][i]);
 				/*
-				 * ---------------------------------------------------------------------
-				 * performs guaussian elimination on this cell.
-				 * 
-				 * assumes that unpacking routines for non-first cells 
-				 * preload C' and rhs' from previous cell.
-				 * 
-				 * assumed send happens outside this routine, but that
-				 * c'(IMAX) and rhs'(IMAX) will be sent to next cell
-				 * ---------------------------------------------------------------------
-				 * outer most do loops - sweeping in i direction
-				 * ---------------------------------------------------------------------
-				 * multiply c(0,j,k) by b_inverse and copy back to c
-				 * multiply rhs(0) by b_inverse(0) and copy to rhs
-				 * ---------------------------------------------------------------------
+				 * -------------------------------------------------------------------
+				 * B(i) = B(i) - C(i-1)*A(i)
+				 * -------------------------------------------------------------------
 				 */
-				binvcrhs(lhs[0][BB], lhs[0][CC], rhs[k][j][0]);
+				matmul_sub(lhs[i][AA], lhs[i-1][CC], lhs[i][BB]);
 				/*
-				 * ---------------------------------------------------------------------
-				 * begin inner most do loop
-				 * do all the elements of the cell unless last 
-				 * ---------------------------------------------------------------------
+				 * -------------------------------------------------------------------
+				 * multiply c(i,j,k) by b_inverse and copy back to c
+				 * multiply rhs(1,j,k) by b_inverse(1,j,k) and copy to rhs
+				 * -------------------------------------------------------------------
 				 */
-				for(i=1; i<=isize-1; i++){
-					/*
-					 * -------------------------------------------------------------------
-					 * rhs(i) = rhs(i) - A*rhs(i-1)
-					 * -------------------------------------------------------------------
-					 */
-					matvec_sub(lhs[i][AA], rhs[k][j][i-1], rhs[k][j][i]);
-					/*
-					 * -------------------------------------------------------------------
-					 * B(i) = B(i) - C(i-1)*A(i)
-					 * -------------------------------------------------------------------
-					 */
-					matmul_sub(lhs[i][AA], lhs[i-1][CC], lhs[i][BB]);
-					/*
-					 * -------------------------------------------------------------------
-					 * multiply c(i,j,k) by b_inverse and copy back to c
-					 * multiply rhs(1,j,k) by b_inverse(1,j,k) and copy to rhs
-					 * -------------------------------------------------------------------
-					 */
-					binvcrhs(lhs[i][BB], lhs[i][CC], rhs[k][j][i]);
-				}
-				/*
-				 * ---------------------------------------------------------------------
-				 * rhs(isize) = rhs(isize) - A*rhs(isize-1)
-				 * ---------------------------------------------------------------------
-				 */
-				matvec_sub(lhs[isize][AA], rhs[k][j][isize-1], rhs[k][j][isize]);
-				/*
-				 * ---------------------------------------------------------------------
-				 * B(isize) = B(isize) - C(isize-1)*A(isize)
-				 * ---------------------------------------------------------------------
-				 */
-				matmul_sub(lhs[isize][AA], lhs[isize-1][CC], lhs[isize][BB]);
-				/*
-				 * ---------------------------------------------------------------------
-				 * multiply rhs() by b_inverse() and copy to rhs
-				 * ---------------------------------------------------------------------
-				 */
-				binvrhs(lhs[isize][BB], rhs[k][j][isize]);
-				/*
-				 * ---------------------------------------------------------------------
-				 * back solve: if last cell, then generate U(isize)=rhs(isize)
-				 * else assume U(isize) is loaded in un pack backsub_info
-				 * so just use it
-				 * after u(istart) will be sent to next cell
-				 * ---------------------------------------------------------------------
-				 */
-				for(i=isize-1; i>=0; i--){
-					for(m=0; m<BLOCK_SIZE; m++){
-						for(n=0; n<BLOCK_SIZE; n++){
-							rhs[k][j][i][m]=rhs[k][j][i][m]-lhs[i][CC][n][m]*rhs[k][j][i+1][n];
-						}
+				binvcrhs(lhs[i][BB], lhs[i][CC], rhs[k][j][i]);
+			}
+			/*
+			 * ---------------------------------------------------------------------
+			 * rhs(isize) = rhs(isize) - A*rhs(isize-1)
+			 * ---------------------------------------------------------------------
+			 */
+			matvec_sub(lhs[isize][AA], rhs[k][j][isize-1], rhs[k][j][isize]);
+			/*
+			 * ---------------------------------------------------------------------
+			 * B(isize) = B(isize) - C(isize-1)*A(isize)
+			 * ---------------------------------------------------------------------
+			 */
+			matmul_sub(lhs[isize][AA], lhs[isize-1][CC], lhs[isize][BB]);
+			/*
+			 * ---------------------------------------------------------------------
+			 * multiply rhs() by b_inverse() and copy to rhs
+			 * ---------------------------------------------------------------------
+			 */
+			binvrhs(lhs[isize][BB], rhs[k][j][isize]);
+			/*
+			 * ---------------------------------------------------------------------
+			 * back solve: if last cell, then generate U(isize)=rhs(isize)
+			 * else assume U(isize) is loaded in un pack backsub_info
+			 * so just use it
+			 * after u(istart) will be sent to next cell
+			 * ---------------------------------------------------------------------
+			 */
+			for(i=isize-1; i>=0; i--){
+				for(m=0; m<BLOCK_SIZE; m++){
+					for(n=0; n<BLOCK_SIZE; n++){
+						rhs[k][j][i][m]=rhs[k][j][i][m]-lhs[i][CC][n][m]*rhs[k][j][i+1][n];
 					}
 				}
 			}
 		}
+	}
 	});
 	if(timeron){timer_stop(T_XSOLVE);}
 }
@@ -2769,311 +2717,310 @@ void y_solve(){
 	 * determine a (labeled f) and n jacobians for cell c
 	 * ---------------------------------------------------------------------
 	 */
-	tbb::parallel_for(tbb::blocked_range<size_t>(1,grid_points[2]-1),[&](const tbb::blocked_range<size_t>& r){
-	    double fjac[PROBLEM_SIZE+1][5][5];
-		double njac[PROBLEM_SIZE+1][5][5];
-		double lhs[PROBLEM_SIZE+1][3][5][5];
-    	double tmp1, tmp2, tmp3;
-    	int i, j, k, m, n;
-
-		for(k=r.begin(); k!=r.end(); k++){
-			for(i=1; i<=grid_points[0]-2; i++){
-				for(j=0; j<=jsize; j++){
-					tmp1=rho_i[k][j][i];
-					tmp2=tmp1*tmp1;
-					tmp3=tmp1*tmp2;
-					fjac[j][0][0]=0.0;
-					fjac[j][1][0]=0.0;
-					fjac[j][2][0]=1.0;
-					fjac[j][3][0]=0.0;
-					fjac[j][4][0]=0.0;
-					fjac[j][0][1]=-(u[k][j][i][1]*u[k][j][i][2])*tmp2;
-					fjac[j][1][1]=u[k][j][i][2]*tmp1;
-					fjac[j][2][1]=u[k][j][i][1]*tmp1;
-					fjac[j][3][1]=0.0;
-					fjac[j][4][1]=0.0;
-					fjac[j][0][2]=-(u[k][j][i][2]*u[k][j][i][2]*tmp2)+c2*qs[k][j][i];
-					fjac[j][1][2]=-c2*u[k][j][i][1]*tmp1;
-					fjac[j][2][2]=(2.0-c2)*u[k][j][i][2]*tmp1;
-					fjac[j][3][2]=-c2*u[k][j][i][3]*tmp1;
-					fjac[j][4][2]=c2;
-					fjac[j][0][3]=-(u[k][j][i][2]*u[k][j][i][3])*tmp2;
-					fjac[j][1][3]=0.0;
-					fjac[j][2][3]=u[k][j][i][3]*tmp1;
-					fjac[j][3][3]=u[k][j][i][2]*tmp1;
-					fjac[j][4][3]=0.0;
-					fjac[j][0][4]=(c2*2.0*square[k][j][i]-c1*u[k][j][i][4])*u[k][j][i][2]*tmp2;
-					fjac[j][1][4]=-c2*u[k][j][i][1]*u[k][j][i][2]*tmp2;
-					fjac[j][2][4]=c1*u[k][j][i][4]*tmp1-c2*(qs[k][j][i]+u[k][j][i][2]*u[k][j][i][2]*tmp2);
-					fjac[j][3][4]=-c2*(u[k][j][i][2]*u[k][j][i][3])*tmp2;
-					fjac[j][4][4]=c1*u[k][j][i][2]*tmp1;
-					njac[j][0][0]=0.0;
-					njac[j][1][0]=0.0;
-					njac[j][2][0]=0.0;
-					njac[j][3][0]=0.0;
-					njac[j][4][0]=0.0;
-					njac[j][0][1]=-c3c4*tmp2*u[k][j][i][1];
-					njac[j][1][1]=c3c4*tmp1;
-					njac[j][2][1]=0.0;
-					njac[j][3][1]=0.0;
-					njac[j][4][1]=0.0;
-					njac[j][0][2]=-con43*c3c4*tmp2*u[k][j][i][2];
-					njac[j][1][2]=0.0;
-					njac[j][2][2]=con43*c3c4*tmp1;
-					njac[j][3][2]=0.0;
-					njac[j][4][2]=0.0;
-					njac[j][0][3]=-c3c4*tmp2*u[k][j][i][3];
-					njac[j][1][3]=0.0;
-					njac[j][2][3]=0.0;
-					njac[j][3][3]=c3c4*tmp1;
-					njac[j][4][3]=0.0;
-					njac[j][0][4]=-(c3c4-c1345)*tmp3*(u[k][j][i][1]*u[k][j][i][1])
-						-(con43*c3c4-c1345)*tmp3*(u[k][j][i][2]*u[k][j][i][2])
-						-(c3c4-c1345)*tmp3*(u[k][j][i][3]*u[k][j][i][3])
-						-c1345*tmp2*u[k][j][i][4];
-					njac[j][1][4]=(c3c4-c1345)*tmp2*u[k][j][i][1];
-					njac[j][2][4]=(con43*c3c4-c1345)*tmp2*u[k][j][i][2];
-					njac[j][3][4]=(c3c4-c1345)*tmp2*u[k][j][i][3];
-					njac[j][4][4]=(c1345)*tmp1;
-				}
+	npb_cilk::for_blocks(1, grid_points[2]-1, [&](long kb, long ke){
+		solve_scratch sc;
+		double (*fjac)[5][5] = sc.fjac;
+		double (*njac)[5][5] = sc.njac;
+		double (*lhs)[3][5][5] = sc.lhs;
+		double tmp1, tmp2, tmp3;
+		int i, j, k, m, n;
+	for(k=kb; k<ke; k++){
+		for(i=1; i<=grid_points[0]-2; i++){
+			for(j=0; j<=jsize; j++){
+				tmp1=rho_i[k][j][i];
+				tmp2=tmp1*tmp1;
+				tmp3=tmp1*tmp2;
+				fjac[j][0][0]=0.0;
+				fjac[j][1][0]=0.0;
+				fjac[j][2][0]=1.0;
+				fjac[j][3][0]=0.0;
+				fjac[j][4][0]=0.0;
+				fjac[j][0][1]=-(u[k][j][i][1]*u[k][j][i][2])*tmp2;
+				fjac[j][1][1]=u[k][j][i][2]*tmp1;
+				fjac[j][2][1]=u[k][j][i][1]*tmp1;
+				fjac[j][3][1]=0.0;
+				fjac[j][4][1]=0.0;
+				fjac[j][0][2]=-(u[k][j][i][2]*u[k][j][i][2]*tmp2)+c2*qs[k][j][i];
+				fjac[j][1][2]=-c2*u[k][j][i][1]*tmp1;
+				fjac[j][2][2]=(2.0-c2)*u[k][j][i][2]*tmp1;
+				fjac[j][3][2]=-c2*u[k][j][i][3]*tmp1;
+				fjac[j][4][2]=c2;
+				fjac[j][0][3]=-(u[k][j][i][2]*u[k][j][i][3])*tmp2;
+				fjac[j][1][3]=0.0;
+				fjac[j][2][3]=u[k][j][i][3]*tmp1;
+				fjac[j][3][3]=u[k][j][i][2]*tmp1;
+				fjac[j][4][3]=0.0;
+				fjac[j][0][4]=(c2*2.0*square[k][j][i]-c1*u[k][j][i][4])*u[k][j][i][2]*tmp2;
+				fjac[j][1][4]=-c2*u[k][j][i][1]*u[k][j][i][2]*tmp2;
+				fjac[j][2][4]=c1*u[k][j][i][4]*tmp1-c2*(qs[k][j][i]+u[k][j][i][2]*u[k][j][i][2]*tmp2);
+				fjac[j][3][4]=-c2*(u[k][j][i][2]*u[k][j][i][3])*tmp2;
+				fjac[j][4][4]=c1*u[k][j][i][2]*tmp1;
+				njac[j][0][0]=0.0;
+				njac[j][1][0]=0.0;
+				njac[j][2][0]=0.0;
+				njac[j][3][0]=0.0;
+				njac[j][4][0]=0.0;
+				njac[j][0][1]=-c3c4*tmp2*u[k][j][i][1];
+				njac[j][1][1]=c3c4*tmp1;
+				njac[j][2][1]=0.0;
+				njac[j][3][1]=0.0;
+				njac[j][4][1]=0.0;
+				njac[j][0][2]=-con43*c3c4*tmp2*u[k][j][i][2];
+				njac[j][1][2]=0.0;
+				njac[j][2][2]=con43*c3c4*tmp1;
+				njac[j][3][2]=0.0;
+				njac[j][4][2]=0.0;
+				njac[j][0][3]=-c3c4*tmp2*u[k][j][i][3];
+				njac[j][1][3]=0.0;
+				njac[j][2][3]=0.0;
+				njac[j][3][3]=c3c4*tmp1;
+				njac[j][4][3]=0.0;
+				njac[j][0][4]=-(c3c4-c1345)*tmp3*(u[k][j][i][1]*u[k][j][i][1])
+					-(con43*c3c4-c1345)*tmp3*(u[k][j][i][2]*u[k][j][i][2])
+					-(c3c4-c1345)*tmp3*(u[k][j][i][3]*u[k][j][i][3])
+					-c1345*tmp2*u[k][j][i][4];
+				njac[j][1][4]=(c3c4-c1345)*tmp2*u[k][j][i][1];
+				njac[j][2][4]=(con43*c3c4-c1345)*tmp2*u[k][j][i][2];
+				njac[j][3][4]=(c3c4-c1345)*tmp2*u[k][j][i][3];
+				njac[j][4][4]=(c1345)*tmp1;
+			}
+			/*
+			 * ---------------------------------------------------------------------
+			 * now joacobians set, so form left hand side in y direction
+			 * ---------------------------------------------------------------------
+			 */
+			lhsinit(lhs, jsize);
+			for(j=1; j<=jsize-1; j++){
+				tmp1=dt*ty1;
+				tmp2=dt*ty2;
+				lhs[j][AA][0][0]=-tmp2*fjac[j-1][0][0]
+					-tmp1*njac[j-1][0][0]
+					-tmp1*dy1; 
+				lhs[j][AA][1][0]=-tmp2*fjac[j-1][1][0]
+					-tmp1*njac[j-1][1][0];
+				lhs[j][AA][2][0]=-tmp2*fjac[j-1][2][0]
+					-tmp1*njac[j-1][2][0];
+				lhs[j][AA][3][0]=-tmp2*fjac[j-1][3][0]
+					-tmp1*njac[j-1][3][0];
+				lhs[j][AA][4][0]=-tmp2*fjac[j-1][4][0]
+					-tmp1*njac[j-1][4][0];
+				lhs[j][AA][0][1]=-tmp2*fjac[j-1][0][1]
+					-tmp1*njac[j-1][0][1];
+				lhs[j][AA][1][1]=-tmp2*fjac[j-1][1][1]
+					-tmp1*njac[j-1][1][1]
+					-tmp1*dy2;
+				lhs[j][AA][2][1]=-tmp2*fjac[j-1][2][1]
+					-tmp1*njac[j-1][2][1];
+				lhs[j][AA][3][1]=-tmp2*fjac[j-1][3][1]
+					-tmp1*njac[j-1][3][1];
+				lhs[j][AA][4][1]=-tmp2*fjac[j-1][4][1]
+					-tmp1*njac[j-1][4][1];
+				lhs[j][AA][0][2]=-tmp2*fjac[j-1][0][2]
+					-tmp1*njac[j-1][0][2];
+				lhs[j][AA][1][2]=-tmp2*fjac[j-1][1][2]
+					-tmp1*njac[j-1][1][2];
+				lhs[j][AA][2][2]=-tmp2*fjac[j-1][2][2]
+					-tmp1*njac[j-1][2][2]
+					-tmp1*dy3;
+				lhs[j][AA][3][2]=-tmp2*fjac[j-1][3][2]
+					-tmp1*njac[j-1][3][2];
+				lhs[j][AA][4][2]=-tmp2*fjac[j-1][4][2]
+					-tmp1*njac[j-1][4][2];
+				lhs[j][AA][0][3]=-tmp2*fjac[j-1][0][3]
+					-tmp1*njac[j-1][0][3];
+				lhs[j][AA][1][3]=-tmp2*fjac[j-1][1][3]
+					-tmp1*njac[j-1][1][3];
+				lhs[j][AA][2][3]=-tmp2*fjac[j-1][2][3]
+					-tmp1*njac[j-1][2][3];
+				lhs[j][AA][3][3]=-tmp2*fjac[j-1][3][3]
+					-tmp1*njac[j-1][3][3]
+					-tmp1*dy4;
+				lhs[j][AA][4][3]=-tmp2*fjac[j-1][4][3]
+					-tmp1*njac[j-1][4][3];
+				lhs[j][AA][0][4]=-tmp2*fjac[j-1][0][4]
+					-tmp1*njac[j-1][0][4];
+				lhs[j][AA][1][4]=-tmp2*fjac[j-1][1][4]
+					-tmp1*njac[j-1][1][4];
+				lhs[j][AA][2][4]=-tmp2*fjac[j-1][2][4]
+					-tmp1*njac[j-1][2][4];
+				lhs[j][AA][3][4]=-tmp2*fjac[j-1][3][4]
+					-tmp1*njac[j-1][3][4];
+				lhs[j][AA][4][4]=-tmp2*fjac[j-1][4][4]
+					-tmp1*njac[j-1][4][4]
+					-tmp1*dy5;
+				lhs[j][BB][0][0]=1.0
+					+tmp1*2.0*njac[j][0][0]
+					+tmp1*2.0*dy1;
+				lhs[j][BB][1][0]=tmp1*2.0*njac[j][1][0];
+				lhs[j][BB][2][0]=tmp1*2.0*njac[j][2][0];
+				lhs[j][BB][3][0]=tmp1*2.0*njac[j][3][0];
+				lhs[j][BB][4][0]=tmp1*2.0*njac[j][4][0];
+				lhs[j][BB][0][1]=tmp1*2.0*njac[j][0][1];
+				lhs[j][BB][1][1]=1.0
+					+tmp1*2.0*njac[j][1][1]
+					+tmp1*2.0*dy2;
+				lhs[j][BB][2][1]=tmp1*2.0*njac[j][2][1];
+				lhs[j][BB][3][1]=tmp1*2.0*njac[j][3][1];
+				lhs[j][BB][4][1]=tmp1*2.0*njac[j][4][1];
+				lhs[j][BB][0][2]=tmp1*2.0*njac[j][0][2];
+				lhs[j][BB][1][2]=tmp1*2.0*njac[j][1][2];
+				lhs[j][BB][2][2]=1.0
+					+tmp1*2.0*njac[j][2][2]
+					+tmp1*2.0*dy3;
+				lhs[j][BB][3][2]=tmp1*2.0*njac[j][3][2];
+				lhs[j][BB][4][2]=tmp1*2.0*njac[j][4][2];
+				lhs[j][BB][0][3]=tmp1*2.0*njac[j][0][3];
+				lhs[j][BB][1][3]=tmp1*2.0*njac[j][1][3];
+				lhs[j][BB][2][3]=tmp1*2.0*njac[j][2][3];
+				lhs[j][BB][3][3]=1.0
+					+tmp1*2.0*njac[j][3][3]
+					+tmp1*2.0*dy4;
+				lhs[j][BB][4][3]=tmp1*2.0*njac[j][4][3];
+				lhs[j][BB][0][4]=tmp1*2.0*njac[j][0][4];
+				lhs[j][BB][1][4]=tmp1*2.0*njac[j][1][4];
+				lhs[j][BB][2][4]=tmp1*2.0*njac[j][2][4];
+				lhs[j][BB][3][4]=tmp1*2.0*njac[j][3][4];
+				lhs[j][BB][4][4]=1.0
+					+tmp1*2.0*njac[j][4][4] 
+					+tmp1*2.0*dy5;
+				lhs[j][CC][0][0]=tmp2*fjac[j+1][0][0]
+					-tmp1*njac[j+1][0][0]
+					-tmp1*dy1;
+				lhs[j][CC][1][0]=tmp2*fjac[j+1][1][0]
+					-tmp1*njac[j+1][1][0];
+				lhs[j][CC][2][0]=tmp2*fjac[j+1][2][0]
+					-tmp1*njac[j+1][2][0];
+				lhs[j][CC][3][0]=tmp2*fjac[j+1][3][0]
+					-tmp1*njac[j+1][3][0];
+				lhs[j][CC][4][0]=tmp2*fjac[j+1][4][0]
+					-tmp1*njac[j+1][4][0];
+				lhs[j][CC][0][1]=tmp2*fjac[j+1][0][1]
+					-tmp1*njac[j+1][0][1];
+				lhs[j][CC][1][1]=tmp2*fjac[j+1][1][1]
+					-tmp1*njac[j+1][1][1]
+					-tmp1*dy2;
+				lhs[j][CC][2][1]=tmp2*fjac[j+1][2][1]
+					-tmp1*njac[j+1][2][1];
+				lhs[j][CC][3][1]=tmp2*fjac[j+1][3][1]
+					-tmp1*njac[j+1][3][1];
+				lhs[j][CC][4][1]=tmp2*fjac[j+1][4][1]
+					-tmp1*njac[j+1][4][1];
+				lhs[j][CC][0][2]=tmp2*fjac[j+1][0][2]
+					-tmp1*njac[j+1][0][2];
+				lhs[j][CC][1][2]=tmp2*fjac[j+1][1][2]
+					-tmp1*njac[j+1][1][2];
+				lhs[j][CC][2][2]=tmp2*fjac[j+1][2][2]
+					-tmp1*njac[j+1][2][2]
+					-tmp1*dy3;
+				lhs[j][CC][3][2]=tmp2*fjac[j+1][3][2]
+					-tmp1*njac[j+1][3][2];
+				lhs[j][CC][4][2]=tmp2*fjac[j+1][4][2]
+					-tmp1*njac[j+1][4][2];
+				lhs[j][CC][0][3]=tmp2*fjac[j+1][0][3]
+					-tmp1*njac[j+1][0][3];
+				lhs[j][CC][1][3]=tmp2*fjac[j+1][1][3]
+					-tmp1*njac[j+1][1][3];
+				lhs[j][CC][2][3]=tmp2*fjac[j+1][2][3]
+					-tmp1*njac[j+1][2][3];
+				lhs[j][CC][3][3]=tmp2*fjac[j+1][3][3]
+					-tmp1*njac[j+1][3][3]
+					-tmp1*dy4;
+				lhs[j][CC][4][3]=tmp2*fjac[j+1][4][3]
+					-tmp1*njac[j+1][4][3];
+				lhs[j][CC][0][4]=tmp2*fjac[j+1][0][4]
+					-tmp1*njac[j+1][0][4];
+				lhs[j][CC][1][4]=tmp2*fjac[j+1][1][4]
+					-tmp1*njac[j+1][1][4];
+				lhs[j][CC][2][4]=tmp2*fjac[j+1][2][4]
+					-tmp1*njac[j+1][2][4];
+				lhs[j][CC][3][4]=tmp2*fjac[j+1][3][4]
+					-tmp1*njac[j+1][3][4];
+				lhs[j][CC][4][4]=tmp2*fjac[j+1][4][4]
+					-tmp1*njac[j+1][4][4]
+					-tmp1*dy5;
+			}
+			/*
+			 * ---------------------------------------------------------------------
+			 * performs guaussian elimination on this cell.
+			 *
+			 * assumes that unpacking routines for non-first cells 
+			 * preload c' and rhs' from previous cell.
+			 * 
+			 * assumed send happens outside this routine, but that
+			 * c'(JMAX) and rhs'(JMAX) will be sent to next cell
+			 * ---------------------------------------------------------------------
+			 * multiply c(i,0,k) by b_inverse and copy back to c
+			 * multiply rhs(0) by b_inverse(0) and copy to rhs
+			 * ---------------------------------------------------------------------
+			 */
+			binvcrhs(lhs[0][BB], lhs[0][CC], rhs[k][0][i]);
+			/*
+			 * ---------------------------------------------------------------------
+			 * begin inner most do loop
+			 * do all the elements of the cell unless last 
+			 * ---------------------------------------------------------------------
+			 */
+			for(j=1; j<=jsize-1; j++){
 				/*
-				 * ---------------------------------------------------------------------
-				 * now joacobians set, so form left hand side in y direction
-				 * ---------------------------------------------------------------------
+				 * -------------------------------------------------------------------
+				 * subtract A*lhs_vector(j-1) from lhs_vector(j)
+				 *  
+				 * rhs(j) = rhs(j) - A*rhs(j-1)
+				 * -------------------------------------------------------------------
 				 */
-				lhsinit(lhs, jsize);
-				for(j=1; j<=jsize-1; j++){
-					tmp1=dt*ty1;
-					tmp2=dt*ty2;
-					lhs[j][AA][0][0]=-tmp2*fjac[j-1][0][0]
-						-tmp1*njac[j-1][0][0]
-						-tmp1*dy1; 
-					lhs[j][AA][1][0]=-tmp2*fjac[j-1][1][0]
-						-tmp1*njac[j-1][1][0];
-					lhs[j][AA][2][0]=-tmp2*fjac[j-1][2][0]
-						-tmp1*njac[j-1][2][0];
-					lhs[j][AA][3][0]=-tmp2*fjac[j-1][3][0]
-						-tmp1*njac[j-1][3][0];
-					lhs[j][AA][4][0]=-tmp2*fjac[j-1][4][0]
-						-tmp1*njac[j-1][4][0];
-					lhs[j][AA][0][1]=-tmp2*fjac[j-1][0][1]
-						-tmp1*njac[j-1][0][1];
-					lhs[j][AA][1][1]=-tmp2*fjac[j-1][1][1]
-						-tmp1*njac[j-1][1][1]
-						-tmp1*dy2;
-					lhs[j][AA][2][1]=-tmp2*fjac[j-1][2][1]
-						-tmp1*njac[j-1][2][1];
-					lhs[j][AA][3][1]=-tmp2*fjac[j-1][3][1]
-						-tmp1*njac[j-1][3][1];
-					lhs[j][AA][4][1]=-tmp2*fjac[j-1][4][1]
-						-tmp1*njac[j-1][4][1];
-					lhs[j][AA][0][2]=-tmp2*fjac[j-1][0][2]
-						-tmp1*njac[j-1][0][2];
-					lhs[j][AA][1][2]=-tmp2*fjac[j-1][1][2]
-						-tmp1*njac[j-1][1][2];
-					lhs[j][AA][2][2]=-tmp2*fjac[j-1][2][2]
-						-tmp1*njac[j-1][2][2]
-						-tmp1*dy3;
-					lhs[j][AA][3][2]=-tmp2*fjac[j-1][3][2]
-						-tmp1*njac[j-1][3][2];
-					lhs[j][AA][4][2]=-tmp2*fjac[j-1][4][2]
-						-tmp1*njac[j-1][4][2];
-					lhs[j][AA][0][3]=-tmp2*fjac[j-1][0][3]
-						-tmp1*njac[j-1][0][3];
-					lhs[j][AA][1][3]=-tmp2*fjac[j-1][1][3]
-						-tmp1*njac[j-1][1][3];
-					lhs[j][AA][2][3]=-tmp2*fjac[j-1][2][3]
-						-tmp1*njac[j-1][2][3];
-					lhs[j][AA][3][3]=-tmp2*fjac[j-1][3][3]
-						-tmp1*njac[j-1][3][3]
-						-tmp1*dy4;
-					lhs[j][AA][4][3]=-tmp2*fjac[j-1][4][3]
-						-tmp1*njac[j-1][4][3];
-					lhs[j][AA][0][4]=-tmp2*fjac[j-1][0][4]
-						-tmp1*njac[j-1][0][4];
-					lhs[j][AA][1][4]=-tmp2*fjac[j-1][1][4]
-						-tmp1*njac[j-1][1][4];
-					lhs[j][AA][2][4]=-tmp2*fjac[j-1][2][4]
-						-tmp1*njac[j-1][2][4];
-					lhs[j][AA][3][4]=-tmp2*fjac[j-1][3][4]
-						-tmp1*njac[j-1][3][4];
-					lhs[j][AA][4][4]=-tmp2*fjac[j-1][4][4]
-						-tmp1*njac[j-1][4][4]
-						-tmp1*dy5;
-					lhs[j][BB][0][0]=1.0
-						+tmp1*2.0*njac[j][0][0]
-						+tmp1*2.0*dy1;
-					lhs[j][BB][1][0]=tmp1*2.0*njac[j][1][0];
-					lhs[j][BB][2][0]=tmp1*2.0*njac[j][2][0];
-					lhs[j][BB][3][0]=tmp1*2.0*njac[j][3][0];
-					lhs[j][BB][4][0]=tmp1*2.0*njac[j][4][0];
-					lhs[j][BB][0][1]=tmp1*2.0*njac[j][0][1];
-					lhs[j][BB][1][1]=1.0
-						+tmp1*2.0*njac[j][1][1]
-						+tmp1*2.0*dy2;
-					lhs[j][BB][2][1]=tmp1*2.0*njac[j][2][1];
-					lhs[j][BB][3][1]=tmp1*2.0*njac[j][3][1];
-					lhs[j][BB][4][1]=tmp1*2.0*njac[j][4][1];
-					lhs[j][BB][0][2]=tmp1*2.0*njac[j][0][2];
-					lhs[j][BB][1][2]=tmp1*2.0*njac[j][1][2];
-					lhs[j][BB][2][2]=1.0
-						+tmp1*2.0*njac[j][2][2]
-						+tmp1*2.0*dy3;
-					lhs[j][BB][3][2]=tmp1*2.0*njac[j][3][2];
-					lhs[j][BB][4][2]=tmp1*2.0*njac[j][4][2];
-					lhs[j][BB][0][3]=tmp1*2.0*njac[j][0][3];
-					lhs[j][BB][1][3]=tmp1*2.0*njac[j][1][3];
-					lhs[j][BB][2][3]=tmp1*2.0*njac[j][2][3];
-					lhs[j][BB][3][3]=1.0
-						+tmp1*2.0*njac[j][3][3]
-						+tmp1*2.0*dy4;
-					lhs[j][BB][4][3]=tmp1*2.0*njac[j][4][3];
-					lhs[j][BB][0][4]=tmp1*2.0*njac[j][0][4];
-					lhs[j][BB][1][4]=tmp1*2.0*njac[j][1][4];
-					lhs[j][BB][2][4]=tmp1*2.0*njac[j][2][4];
-					lhs[j][BB][3][4]=tmp1*2.0*njac[j][3][4];
-					lhs[j][BB][4][4]=1.0
-						+tmp1*2.0*njac[j][4][4] 
-						+tmp1*2.0*dy5;
-					lhs[j][CC][0][0]=tmp2*fjac[j+1][0][0]
-						-tmp1*njac[j+1][0][0]
-						-tmp1*dy1;
-					lhs[j][CC][1][0]=tmp2*fjac[j+1][1][0]
-						-tmp1*njac[j+1][1][0];
-					lhs[j][CC][2][0]=tmp2*fjac[j+1][2][0]
-						-tmp1*njac[j+1][2][0];
-					lhs[j][CC][3][0]=tmp2*fjac[j+1][3][0]
-						-tmp1*njac[j+1][3][0];
-					lhs[j][CC][4][0]=tmp2*fjac[j+1][4][0]
-						-tmp1*njac[j+1][4][0];
-					lhs[j][CC][0][1]=tmp2*fjac[j+1][0][1]
-						-tmp1*njac[j+1][0][1];
-					lhs[j][CC][1][1]=tmp2*fjac[j+1][1][1]
-						-tmp1*njac[j+1][1][1]
-						-tmp1*dy2;
-					lhs[j][CC][2][1]=tmp2*fjac[j+1][2][1]
-						-tmp1*njac[j+1][2][1];
-					lhs[j][CC][3][1]=tmp2*fjac[j+1][3][1]
-						-tmp1*njac[j+1][3][1];
-					lhs[j][CC][4][1]=tmp2*fjac[j+1][4][1]
-						-tmp1*njac[j+1][4][1];
-					lhs[j][CC][0][2]=tmp2*fjac[j+1][0][2]
-						-tmp1*njac[j+1][0][2];
-					lhs[j][CC][1][2]=tmp2*fjac[j+1][1][2]
-						-tmp1*njac[j+1][1][2];
-					lhs[j][CC][2][2]=tmp2*fjac[j+1][2][2]
-						-tmp1*njac[j+1][2][2]
-						-tmp1*dy3;
-					lhs[j][CC][3][2]=tmp2*fjac[j+1][3][2]
-						-tmp1*njac[j+1][3][2];
-					lhs[j][CC][4][2]=tmp2*fjac[j+1][4][2]
-						-tmp1*njac[j+1][4][2];
-					lhs[j][CC][0][3]=tmp2*fjac[j+1][0][3]
-						-tmp1*njac[j+1][0][3];
-					lhs[j][CC][1][3]=tmp2*fjac[j+1][1][3]
-						-tmp1*njac[j+1][1][3];
-					lhs[j][CC][2][3]=tmp2*fjac[j+1][2][3]
-						-tmp1*njac[j+1][2][3];
-					lhs[j][CC][3][3]=tmp2*fjac[j+1][3][3]
-						-tmp1*njac[j+1][3][3]
-						-tmp1*dy4;
-					lhs[j][CC][4][3]=tmp2*fjac[j+1][4][3]
-						-tmp1*njac[j+1][4][3];
-					lhs[j][CC][0][4]=tmp2*fjac[j+1][0][4]
-						-tmp1*njac[j+1][0][4];
-					lhs[j][CC][1][4]=tmp2*fjac[j+1][1][4]
-						-tmp1*njac[j+1][1][4];
-					lhs[j][CC][2][4]=tmp2*fjac[j+1][2][4]
-						-tmp1*njac[j+1][2][4];
-					lhs[j][CC][3][4]=tmp2*fjac[j+1][3][4]
-						-tmp1*njac[j+1][3][4];
-					lhs[j][CC][4][4]=tmp2*fjac[j+1][4][4]
-						-tmp1*njac[j+1][4][4]
-						-tmp1*dy5;
-				}
+				matvec_sub(lhs[j][AA], rhs[k][j-1][i], rhs[k][j][i]);
 				/*
-				 * ---------------------------------------------------------------------
-				 * performs guaussian elimination on this cell.
-				 *
-				 * assumes that unpacking routines for non-first cells 
-				 * preload c' and rhs' from previous cell.
-				 * 
-				 * assumed send happens outside this routine, but that
-				 * c'(JMAX) and rhs'(JMAX) will be sent to next cell
-				 * ---------------------------------------------------------------------
-				 * multiply c(i,0,k) by b_inverse and copy back to c
-				 * multiply rhs(0) by b_inverse(0) and copy to rhs
-				 * ---------------------------------------------------------------------
+				 * -------------------------------------------------------------------
+				 * B(j) = B(j) - C(j-1)*A(j)
+				 * -------------------------------------------------------------------
 				 */
-				binvcrhs(lhs[0][BB], lhs[0][CC], rhs[k][0][i]);
+				matmul_sub(lhs[j][AA], lhs[j-1][CC], lhs[j][BB]);
 				/*
-				 * ---------------------------------------------------------------------
-				 * begin inner most do loop
-				 * do all the elements of the cell unless last 
-				 * ---------------------------------------------------------------------
+				 * -------------------------------------------------------------------
+				 * multiply c(i,j,k) by b_inverse and copy back to c
+				 * multiply rhs(i,1,k) by b_inverse(i,1,k) and copy to rhs
+				 * -------------------------------------------------------------------
 				 */
-				for(j=1; j<=jsize-1; j++){
-					/*
-					 * -------------------------------------------------------------------
-					 * subtract A*lhs_vector(j-1) from lhs_vector(j)
-					 *  
-					 * rhs(j) = rhs(j) - A*rhs(j-1)
-					 * -------------------------------------------------------------------
-					 */
-					matvec_sub(lhs[j][AA], rhs[k][j-1][i], rhs[k][j][i]);
-					/*
-					 * -------------------------------------------------------------------
-					 * B(j) = B(j) - C(j-1)*A(j)
-					 * -------------------------------------------------------------------
-					 */
-					matmul_sub(lhs[j][AA], lhs[j-1][CC], lhs[j][BB]);
-					/*
-					 * -------------------------------------------------------------------
-					 * multiply c(i,j,k) by b_inverse and copy back to c
-					 * multiply rhs(i,1,k) by b_inverse(i,1,k) and copy to rhs
-					 * -------------------------------------------------------------------
-					 */
-					binvcrhs(lhs[j][BB], lhs[j][CC], rhs[k][j][i]);
-				}
-				/*
-				 * ---------------------------------------------------------------------
-				 * rhs(jsize) = rhs(jsize) - A*rhs(jsize-1)
-				 * ---------------------------------------------------------------------
-				 */
-				matvec_sub(lhs[jsize][AA], rhs[k][jsize-1][i], rhs[k][jsize][i]);
-				/*
-				 * ---------------------------------------------------------------------
-				 * B(jsize) = B(jsize) - C(jsize-1)*A(jsize)
-				 * matmul_sub(aa,i,jsize,k,c,
-				 * $ cc,i,jsize-1,k,c,bb,i,jsize,k)
-				 * ---------------------------------------------------------------------
-				 */
-				matmul_sub(lhs[jsize][AA], lhs[jsize-1][CC], lhs[jsize][BB]);
-				/*
-				 * ---------------------------------------------------------------------
-				 * multiply rhs(jsize) by b_inverse(jsize) and copy to rhs
-				 * ---------------------------------------------------------------------
-				 */
-				binvrhs(lhs[jsize][BB], rhs[k][jsize][i]);
-				/*
-				 * ---------------------------------------------------------------------
-				 * back solve: if last cell, then generate U(jsize)=rhs(jsize)
-				 * else assume U(jsize) is loaded in un pack backsub_info
-				 * so just use it
-				 * after u(jstart) will be sent to next cell
-				 * ---------------------------------------------------------------------
-				 */
-				for(j=jsize-1; j>=0; j--){
-					for(m=0; m<BLOCK_SIZE; m++){
-						for(n=0; n<BLOCK_SIZE; n++){
-							rhs[k][j][i][m]=rhs[k][j][i][m]-lhs[j][CC][n][m]*rhs[k][j+1][i][n];
-						}
+				binvcrhs(lhs[j][BB], lhs[j][CC], rhs[k][j][i]);
+			}
+			/*
+			 * ---------------------------------------------------------------------
+			 * rhs(jsize) = rhs(jsize) - A*rhs(jsize-1)
+			 * ---------------------------------------------------------------------
+			 */
+			matvec_sub(lhs[jsize][AA], rhs[k][jsize-1][i], rhs[k][jsize][i]);
+			/*
+			 * ---------------------------------------------------------------------
+			 * B(jsize) = B(jsize) - C(jsize-1)*A(jsize)
+			 * matmul_sub(aa,i,jsize,k,c,
+			 * $ cc,i,jsize-1,k,c,bb,i,jsize,k)
+			 * ---------------------------------------------------------------------
+			 */
+			matmul_sub(lhs[jsize][AA], lhs[jsize-1][CC], lhs[jsize][BB]);
+			/*
+			 * ---------------------------------------------------------------------
+			 * multiply rhs(jsize) by b_inverse(jsize) and copy to rhs
+			 * ---------------------------------------------------------------------
+			 */
+			binvrhs(lhs[jsize][BB], rhs[k][jsize][i]);
+			/*
+			 * ---------------------------------------------------------------------
+			 * back solve: if last cell, then generate U(jsize)=rhs(jsize)
+			 * else assume U(jsize) is loaded in un pack backsub_info
+			 * so just use it
+			 * after u(jstart) will be sent to next cell
+			 * ---------------------------------------------------------------------
+			 */
+			for(j=jsize-1; j>=0; j--){
+				for(m=0; m<BLOCK_SIZE; m++){
+					for(n=0; n<BLOCK_SIZE; n++){
+						rhs[k][j][i][m]=rhs[k][j][i][m]-lhs[j][CC][n][m]*rhs[k][j+1][i][n];
 					}
 				}
 			}
 		}
+	}
 	});
-
 	if(timeron){timer_stop(T_YSOLVE);}
 }
 
@@ -3103,315 +3050,314 @@ void z_solve(){
 	 * determine c (labeled f) and s jacobians
 	 * ---------------------------------------------------------------------
 	 */
-	tbb::parallel_for(tbb::blocked_range<size_t>(1,grid_points[1]-1),[&](const tbb::blocked_range<size_t>& r){
-	    double fjac[PROBLEM_SIZE+1][5][5];
-		double njac[PROBLEM_SIZE+1][5][5];
-		double lhs[PROBLEM_SIZE+1][3][5][5];
-    	double tmp1, tmp2, tmp3;
-    	int i, j, k, m, n;
-
-		for(j=r.begin(); j!=r.end(); j++){
-			for(i=1; i<=grid_points[0]-2; i++){
-				for(k=0; k<=ksize; k++){
-					tmp1=1.0/u[k][j][i][0];
-					tmp2=tmp1*tmp1;
-					tmp3=tmp1*tmp2;
-					fjac[k][0][0]=0.0;
-					fjac[k][1][0]=0.0;
-					fjac[k][2][0]=0.0;
-					fjac[k][3][0]=1.0;
-					fjac[k][4][0]=0.0;
-					fjac[k][0][1]=-(u[k][j][i][1]*u[k][j][i][3])*tmp2;
-					fjac[k][1][1]=u[k][j][i][3]*tmp1;
-					fjac[k][2][1]=0.0;
-					fjac[k][3][1]=u[k][j][i][1]*tmp1;
-					fjac[k][4][1]=0.0;
-					fjac[k][0][2]=-(u[k][j][i][2]*u[k][j][i][3])*tmp2;
-					fjac[k][1][2]=0.0;
-					fjac[k][2][2]=u[k][j][i][3]*tmp1;
-					fjac[k][3][2]=u[k][j][i][2]*tmp1;
-					fjac[k][4][2]=0.0;
-					fjac[k][0][3]=-(u[k][j][i][3]*u[k][j][i][3]*tmp2)+c2*qs[k][j][i];
-					fjac[k][1][3]=-c2*u[k][j][i][1]*tmp1;
-					fjac[k][2][3]=-c2*u[k][j][i][2]*tmp1;
-					fjac[k][3][3]=(2.0-c2)*u[k][j][i][3]*tmp1;
-					fjac[k][4][3]=c2;
-					fjac[k][0][4]=(c2*2.0*square[k][j][i]-c1*u[k][j][i][4])*u[k][j][i][3]*tmp2;
-					fjac[k][1][4]=-c2*(u[k][j][i][1]*u[k][j][i][3])*tmp2;
-					fjac[k][2][4]=-c2*(u[k][j][i][2]*u[k][j][i][3])*tmp2;
-					fjac[k][3][4]=c1*(u[k][j][i][4]*tmp1)-c2*(qs[k][j][i]+u[k][j][i][3]*u[k][j][i][3]*tmp2);
-					fjac[k][4][4]=c1*u[k][j][i][3]*tmp1;
-					njac[k][0][0]=0.0;
-					njac[k][1][0]=0.0;
-					njac[k][2][0]=0.0;
-					njac[k][3][0]=0.0;
-					njac[k][4][0]=0.0;
-					njac[k][0][1]=-c3c4*tmp2*u[k][j][i][1];
-					njac[k][1][1]=c3c4*tmp1;
-					njac[k][2][1]=0.0;
-					njac[k][3][1]=0.0;
-					njac[k][4][1]=0.0;
-					njac[k][0][2]=-c3c4*tmp2*u[k][j][i][2];
-					njac[k][1][2]=0.0;
-					njac[k][2][2]=c3c4*tmp1;
-					njac[k][3][2]=0.0;
-					njac[k][4][2]=0.0;
-					njac[k][0][3]=-con43*c3c4*tmp2*u[k][j][i][3];
-					njac[k][1][3]=0.0;
-					njac[k][2][3]=0.0;
-					njac[k][3][3]=con43*c3*c4*tmp1;
-					njac[k][4][3]=0.0;
-					njac[k][0][4]=-(c3c4-c1345)*tmp3*(u[k][j][i][1]*u[k][j][i][1])
-						-(c3c4-c1345)*tmp3*(u[k][j][i][2]*u[k][j][i][2])
-						-(con43*c3c4-c1345)*tmp3*(u[k][j][i][3]*u[k][j][i][3])
-						-c1345*tmp2*u[k][j][i][4];
-					njac[k][1][4]=(c3c4-c1345)*tmp2*u[k][j][i][1];
-					njac[k][2][4]=(c3c4-c1345)*tmp2*u[k][j][i][2];
-					njac[k][3][4]=(con43*c3c4-c1345)*tmp2*u[k][j][i][3];
-					njac[k][4][4]=(c1345)*tmp1;
-				}
+	npb_cilk::for_blocks(1, grid_points[1]-1, [&](long jb, long je){
+		solve_scratch sc;
+		double (*fjac)[5][5] = sc.fjac;
+		double (*njac)[5][5] = sc.njac;
+		double (*lhs)[3][5][5] = sc.lhs;
+		double tmp1, tmp2, tmp3;
+		int i, j, k, m, n;
+	for(j=jb; j<je; j++){
+		for(i=1; i<=grid_points[0]-2; i++){
+			for(k=0; k<=ksize; k++){
+				tmp1=1.0/u[k][j][i][0];
+				tmp2=tmp1*tmp1;
+				tmp3=tmp1*tmp2;
+				fjac[k][0][0]=0.0;
+				fjac[k][1][0]=0.0;
+				fjac[k][2][0]=0.0;
+				fjac[k][3][0]=1.0;
+				fjac[k][4][0]=0.0;
+				fjac[k][0][1]=-(u[k][j][i][1]*u[k][j][i][3])*tmp2;
+				fjac[k][1][1]=u[k][j][i][3]*tmp1;
+				fjac[k][2][1]=0.0;
+				fjac[k][3][1]=u[k][j][i][1]*tmp1;
+				fjac[k][4][1]=0.0;
+				fjac[k][0][2]=-(u[k][j][i][2]*u[k][j][i][3])*tmp2;
+				fjac[k][1][2]=0.0;
+				fjac[k][2][2]=u[k][j][i][3]*tmp1;
+				fjac[k][3][2]=u[k][j][i][2]*tmp1;
+				fjac[k][4][2]=0.0;
+				fjac[k][0][3]=-(u[k][j][i][3]*u[k][j][i][3]*tmp2)+c2*qs[k][j][i];
+				fjac[k][1][3]=-c2*u[k][j][i][1]*tmp1;
+				fjac[k][2][3]=-c2*u[k][j][i][2]*tmp1;
+				fjac[k][3][3]=(2.0-c2)*u[k][j][i][3]*tmp1;
+				fjac[k][4][3]=c2;
+				fjac[k][0][4]=(c2*2.0*square[k][j][i]-c1*u[k][j][i][4])*u[k][j][i][3]*tmp2;
+				fjac[k][1][4]=-c2*(u[k][j][i][1]*u[k][j][i][3])*tmp2;
+				fjac[k][2][4]=-c2*(u[k][j][i][2]*u[k][j][i][3])*tmp2;
+				fjac[k][3][4]=c1*(u[k][j][i][4]*tmp1)-c2*(qs[k][j][i]+u[k][j][i][3]*u[k][j][i][3]*tmp2);
+				fjac[k][4][4]=c1*u[k][j][i][3]*tmp1;
+				njac[k][0][0]=0.0;
+				njac[k][1][0]=0.0;
+				njac[k][2][0]=0.0;
+				njac[k][3][0]=0.0;
+				njac[k][4][0]=0.0;
+				njac[k][0][1]=-c3c4*tmp2*u[k][j][i][1];
+				njac[k][1][1]=c3c4*tmp1;
+				njac[k][2][1]=0.0;
+				njac[k][3][1]=0.0;
+				njac[k][4][1]=0.0;
+				njac[k][0][2]=-c3c4*tmp2*u[k][j][i][2];
+				njac[k][1][2]=0.0;
+				njac[k][2][2]=c3c4*tmp1;
+				njac[k][3][2]=0.0;
+				njac[k][4][2]=0.0;
+				njac[k][0][3]=-con43*c3c4*tmp2*u[k][j][i][3];
+				njac[k][1][3]=0.0;
+				njac[k][2][3]=0.0;
+				njac[k][3][3]=con43*c3*c4*tmp1;
+				njac[k][4][3]=0.0;
+				njac[k][0][4]=-(c3c4-c1345)*tmp3*(u[k][j][i][1]*u[k][j][i][1])
+					-(c3c4-c1345)*tmp3*(u[k][j][i][2]*u[k][j][i][2])
+					-(con43*c3c4-c1345)*tmp3*(u[k][j][i][3]*u[k][j][i][3])
+					-c1345*tmp2*u[k][j][i][4];
+				njac[k][1][4]=(c3c4-c1345)*tmp2*u[k][j][i][1];
+				njac[k][2][4]=(c3c4-c1345)*tmp2*u[k][j][i][2];
+				njac[k][3][4]=(con43*c3c4-c1345)*tmp2*u[k][j][i][3];
+				njac[k][4][4]=(c1345)*tmp1;
+			}
+			/*
+			 * ---------------------------------------------------------------------
+			 * now jacobians set, so form left hand side in z direction
+			 * ---------------------------------------------------------------------
+			 */
+			lhsinit(lhs, ksize);
+			for(k=1; k<=ksize-1; k++){
+				tmp1=dt*tz1;
+				tmp2=dt*tz2;
+				lhs[k][AA][0][0]=-tmp2*fjac[k-1][0][0]
+					-tmp1*njac[k-1][0][0]
+					-tmp1*dz1; 
+				lhs[k][AA][1][0]=-tmp2*fjac[k-1][1][0]
+					-tmp1*njac[k-1][1][0];
+				lhs[k][AA][2][0]=-tmp2*fjac[k-1][2][0]
+					-tmp1*njac[k-1][2][0];
+				lhs[k][AA][3][0]=-tmp2*fjac[k-1][3][0]
+					-tmp1*njac[k-1][3][0];
+				lhs[k][AA][4][0]=-tmp2*fjac[k-1][4][0]
+					-tmp1*njac[k-1][4][0];
+				lhs[k][AA][0][1]=-tmp2*fjac[k-1][0][1]
+					-tmp1*njac[k-1][0][1];
+				lhs[k][AA][1][1]=-tmp2*fjac[k-1][1][1]
+					-tmp1*njac[k-1][1][1]
+					-tmp1*dz2;
+				lhs[k][AA][2][1]=-tmp2*fjac[k-1][2][1]
+					-tmp1*njac[k-1][2][1];
+				lhs[k][AA][3][1]=-tmp2*fjac[k-1][3][1]
+					-tmp1*njac[k-1][3][1];
+				lhs[k][AA][4][1]=-tmp2*fjac[k-1][4][1]
+					-tmp1*njac[k-1][4][1];
+				lhs[k][AA][0][2]=-tmp2*fjac[k-1][0][2]
+					-tmp1*njac[k-1][0][2];
+				lhs[k][AA][1][2]=-tmp2*fjac[k-1][1][2]
+					-tmp1*njac[k-1][1][2];
+				lhs[k][AA][2][2]=-tmp2*fjac[k-1][2][2]
+					-tmp1*njac[k-1][2][2]
+					-tmp1*dz3;
+				lhs[k][AA][3][2]=-tmp2*fjac[k-1][3][2]
+					-tmp1*njac[k-1][3][2];
+				lhs[k][AA][4][2]=-tmp2*fjac[k-1][4][2]
+					-tmp1*njac[k-1][4][2];
+				lhs[k][AA][0][3]=-tmp2*fjac[k-1][0][3]
+					-tmp1*njac[k-1][0][3];
+				lhs[k][AA][1][3]=-tmp2*fjac[k-1][1][3]
+					-tmp1*njac[k-1][1][3];
+				lhs[k][AA][2][3]=-tmp2*fjac[k-1][2][3]
+					-tmp1*njac[k-1][2][3];
+				lhs[k][AA][3][3]=-tmp2*fjac[k-1][3][3]
+					-tmp1*njac[k-1][3][3]
+					-tmp1*dz4;
+				lhs[k][AA][4][3]=-tmp2*fjac[k-1][4][3]
+					-tmp1*njac[k-1][4][3];
+				lhs[k][AA][0][4]=-tmp2*fjac[k-1][0][4]
+					-tmp1*njac[k-1][0][4];
+				lhs[k][AA][1][4]=-tmp2*fjac[k-1][1][4]
+					-tmp1*njac[k-1][1][4];
+				lhs[k][AA][2][4]=-tmp2*fjac[k-1][2][4]
+					-tmp1*njac[k-1][2][4];
+				lhs[k][AA][3][4]=-tmp2*fjac[k-1][3][4]
+					-tmp1*njac[k-1][3][4];
+				lhs[k][AA][4][4]=-tmp2*fjac[k-1][4][4]
+					-tmp1*njac[k-1][4][4]
+					-tmp1*dz5;
+				lhs[k][BB][0][0]=1.0
+					+tmp1*2.0*njac[k][0][0]
+					+tmp1*2.0*dz1;
+				lhs[k][BB][1][0]=tmp1*2.0*njac[k][1][0];
+				lhs[k][BB][2][0]=tmp1*2.0*njac[k][2][0];
+				lhs[k][BB][3][0]=tmp1*2.0*njac[k][3][0];
+				lhs[k][BB][4][0]=tmp1*2.0*njac[k][4][0];
+				lhs[k][BB][0][1]=tmp1*2.0*njac[k][0][1];
+				lhs[k][BB][1][1]=1.0
+					+tmp1*2.0*njac[k][1][1]
+					+tmp1*2.0*dz2;
+				lhs[k][BB][2][1]=tmp1*2.0*njac[k][2][1];
+				lhs[k][BB][3][1]=tmp1*2.0*njac[k][3][1];
+				lhs[k][BB][4][1]=tmp1*2.0*njac[k][4][1];
+				lhs[k][BB][0][2]=tmp1*2.0*njac[k][0][2];
+				lhs[k][BB][1][2]=tmp1*2.0*njac[k][1][2];
+				lhs[k][BB][2][2]=1.0
+					+tmp1*2.0*njac[k][2][2]
+					+tmp1*2.0*dz3;
+				lhs[k][BB][3][2]=tmp1*2.0*njac[k][3][2];
+				lhs[k][BB][4][2]=tmp1*2.0*njac[k][4][2];
+				lhs[k][BB][0][3]=tmp1*2.0*njac[k][0][3];
+				lhs[k][BB][1][3]=tmp1*2.0*njac[k][1][3];
+				lhs[k][BB][2][3]=tmp1*2.0*njac[k][2][3];
+				lhs[k][BB][3][3]=1.0
+					+tmp1*2.0*njac[k][3][3]
+					+tmp1*2.0*dz4;
+				lhs[k][BB][4][3]=tmp1*2.0*njac[k][4][3];
+				lhs[k][BB][0][4]=tmp1*2.0*njac[k][0][4];
+				lhs[k][BB][1][4]=tmp1*2.0*njac[k][1][4];
+				lhs[k][BB][2][4]=tmp1*2.0*njac[k][2][4];
+				lhs[k][BB][3][4]=tmp1*2.0*njac[k][3][4];
+				lhs[k][BB][4][4]=1.0
+					+tmp1*2.0*njac[k][4][4] 
+					+tmp1*2.0*dz5;
+				lhs[k][CC][0][0]=tmp2*fjac[k+1][0][0]
+					-tmp1*njac[k+1][0][0]
+					-tmp1*dz1;
+				lhs[k][CC][1][0]=tmp2*fjac[k+1][1][0]
+					-tmp1*njac[k+1][1][0];
+				lhs[k][CC][2][0]=tmp2*fjac[k+1][2][0]
+					-tmp1*njac[k+1][2][0];
+				lhs[k][CC][3][0]=tmp2*fjac[k+1][3][0]
+					-tmp1*njac[k+1][3][0];
+				lhs[k][CC][4][0]=tmp2*fjac[k+1][4][0]
+					-tmp1*njac[k+1][4][0];
+				lhs[k][CC][0][1]=tmp2*fjac[k+1][0][1]
+					-tmp1*njac[k+1][0][1];
+				lhs[k][CC][1][1]=tmp2*fjac[k+1][1][1]
+					-tmp1*njac[k+1][1][1]
+					-tmp1*dz2;
+				lhs[k][CC][2][1]=tmp2*fjac[k+1][2][1]
+					-tmp1*njac[k+1][2][1];
+				lhs[k][CC][3][1]=tmp2*fjac[k+1][3][1]
+					-tmp1*njac[k+1][3][1];
+				lhs[k][CC][4][1]=tmp2*fjac[k+1][4][1]
+					-tmp1*njac[k+1][4][1];
+				lhs[k][CC][0][2]=tmp2*fjac[k+1][0][2]
+					-tmp1*njac[k+1][0][2];
+				lhs[k][CC][1][2]= tmp2*fjac[k+1][1][2]
+					-tmp1*njac[k+1][1][2];
+				lhs[k][CC][2][2]=tmp2*fjac[k+1][2][2]
+					-tmp1*njac[k+1][2][2]
+					-tmp1*dz3;
+				lhs[k][CC][3][2]=tmp2*fjac[k+1][3][2]
+					-tmp1*njac[k+1][3][2];
+				lhs[k][CC][4][2]=tmp2*fjac[k+1][4][2]
+					-tmp1*njac[k+1][4][2];					
+				lhs[k][CC][0][3]=tmp2*fjac[k+1][0][3]
+					-tmp1*njac[k+1][0][3];
+				lhs[k][CC][1][3]=tmp2*fjac[k+1][1][3]
+					-tmp1*njac[k+1][1][3];
+				lhs[k][CC][2][3]=tmp2*fjac[k+1][2][3]
+					-tmp1*njac[k+1][2][3];
+				lhs[k][CC][3][3]=tmp2*fjac[k+1][3][3]
+					-tmp1*njac[k+1][3][3]
+					-tmp1*dz4;
+				lhs[k][CC][4][3]=tmp2*fjac[k+1][4][3]
+					-tmp1*njac[k+1][4][3];
+				lhs[k][CC][0][4]=tmp2*fjac[k+1][0][4]
+					-tmp1*njac[k+1][0][4];
+				lhs[k][CC][1][4]=tmp2*fjac[k+1][1][4]
+					-tmp1*njac[k+1][1][4];
+				lhs[k][CC][2][4]=tmp2*fjac[k+1][2][4]
+					-tmp1*njac[k+1][2][4];
+				lhs[k][CC][3][4]=tmp2*fjac[k+1][3][4]
+					-tmp1*njac[k+1][3][4];
+				lhs[k][CC][4][4]=tmp2*fjac[k+1][4][4]
+					-tmp1*njac[k+1][4][4]
+					-tmp1*dz5;
+			}
+			/*
+			 * ---------------------------------------------------------------------
+			 * performs guaussian elimination on this cell.
+			 *  
+			 * assumes that unpacking routines for non-first cells 
+			 * preload c' and rhs' from previous cell.
+			 *  
+			 * assumed send happens outside this routine, but that
+			 * c'(KMAX) and rhs'(KMAX) will be sent to next cell.
+			 * ---------------------------------------------------------------------
+			 * outer most do loops - sweeping in i direction
+			 * ---------------------------------------------------------------------
+			 * multiply c(i,j,0) by b_inverse and copy back to c
+			 * multiply rhs(0) by b_inverse(0) and copy to rhs
+			 * ---------------------------------------------------------------------
+			 */
+			binvcrhs(lhs[0][BB], lhs[0][CC], rhs[0][j][i]);
+			/*
+			 * ---------------------------------------------------------------------
+			 * begin inner most do loop
+			 * do all the elements of the cell unless last 
+			 * ---------------------------------------------------------------------
+			 */
+			for(k=1; k<=ksize-1; k++){
 				/*
-				 * ---------------------------------------------------------------------
-				 * now jacobians set, so form left hand side in z direction
-				 * ---------------------------------------------------------------------
-				 */
-				lhsinit(lhs, ksize);
-				for(k=1; k<=ksize-1; k++){
-					tmp1=dt*tz1;
-					tmp2=dt*tz2;
-					lhs[k][AA][0][0]=-tmp2*fjac[k-1][0][0]
-						-tmp1*njac[k-1][0][0]
-						-tmp1*dz1; 
-					lhs[k][AA][1][0]=-tmp2*fjac[k-1][1][0]
-						-tmp1*njac[k-1][1][0];
-					lhs[k][AA][2][0]=-tmp2*fjac[k-1][2][0]
-						-tmp1*njac[k-1][2][0];
-					lhs[k][AA][3][0]=-tmp2*fjac[k-1][3][0]
-						-tmp1*njac[k-1][3][0];
-					lhs[k][AA][4][0]=-tmp2*fjac[k-1][4][0]
-						-tmp1*njac[k-1][4][0];
-					lhs[k][AA][0][1]=-tmp2*fjac[k-1][0][1]
-						-tmp1*njac[k-1][0][1];
-					lhs[k][AA][1][1]=-tmp2*fjac[k-1][1][1]
-						-tmp1*njac[k-1][1][1]
-						-tmp1*dz2;
-					lhs[k][AA][2][1]=-tmp2*fjac[k-1][2][1]
-						-tmp1*njac[k-1][2][1];
-					lhs[k][AA][3][1]=-tmp2*fjac[k-1][3][1]
-						-tmp1*njac[k-1][3][1];
-					lhs[k][AA][4][1]=-tmp2*fjac[k-1][4][1]
-						-tmp1*njac[k-1][4][1];
-					lhs[k][AA][0][2]=-tmp2*fjac[k-1][0][2]
-						-tmp1*njac[k-1][0][2];
-					lhs[k][AA][1][2]=-tmp2*fjac[k-1][1][2]
-						-tmp1*njac[k-1][1][2];
-					lhs[k][AA][2][2]=-tmp2*fjac[k-1][2][2]
-						-tmp1*njac[k-1][2][2]
-						-tmp1*dz3;
-					lhs[k][AA][3][2]=-tmp2*fjac[k-1][3][2]
-						-tmp1*njac[k-1][3][2];
-					lhs[k][AA][4][2]=-tmp2*fjac[k-1][4][2]
-						-tmp1*njac[k-1][4][2];
-					lhs[k][AA][0][3]=-tmp2*fjac[k-1][0][3]
-						-tmp1*njac[k-1][0][3];
-					lhs[k][AA][1][3]=-tmp2*fjac[k-1][1][3]
-						-tmp1*njac[k-1][1][3];
-					lhs[k][AA][2][3]=-tmp2*fjac[k-1][2][3]
-						-tmp1*njac[k-1][2][3];
-					lhs[k][AA][3][3]=-tmp2*fjac[k-1][3][3]
-						-tmp1*njac[k-1][3][3]
-						-tmp1*dz4;
-					lhs[k][AA][4][3]=-tmp2*fjac[k-1][4][3]
-						-tmp1*njac[k-1][4][3];
-					lhs[k][AA][0][4]=-tmp2*fjac[k-1][0][4]
-						-tmp1*njac[k-1][0][4];
-					lhs[k][AA][1][4]=-tmp2*fjac[k-1][1][4]
-						-tmp1*njac[k-1][1][4];
-					lhs[k][AA][2][4]=-tmp2*fjac[k-1][2][4]
-						-tmp1*njac[k-1][2][4];
-					lhs[k][AA][3][4]=-tmp2*fjac[k-1][3][4]
-						-tmp1*njac[k-1][3][4];
-					lhs[k][AA][4][4]=-tmp2*fjac[k-1][4][4]
-						-tmp1*njac[k-1][4][4]
-						-tmp1*dz5;
-					lhs[k][BB][0][0]=1.0
-						+tmp1*2.0*njac[k][0][0]
-						+tmp1*2.0*dz1;
-					lhs[k][BB][1][0]=tmp1*2.0*njac[k][1][0];
-					lhs[k][BB][2][0]=tmp1*2.0*njac[k][2][0];
-					lhs[k][BB][3][0]=tmp1*2.0*njac[k][3][0];
-					lhs[k][BB][4][0]=tmp1*2.0*njac[k][4][0];
-					lhs[k][BB][0][1]=tmp1*2.0*njac[k][0][1];
-					lhs[k][BB][1][1]=1.0
-						+tmp1*2.0*njac[k][1][1]
-						+tmp1*2.0*dz2;
-					lhs[k][BB][2][1]=tmp1*2.0*njac[k][2][1];
-					lhs[k][BB][3][1]=tmp1*2.0*njac[k][3][1];
-					lhs[k][BB][4][1]=tmp1*2.0*njac[k][4][1];
-					lhs[k][BB][0][2]=tmp1*2.0*njac[k][0][2];
-					lhs[k][BB][1][2]=tmp1*2.0*njac[k][1][2];
-					lhs[k][BB][2][2]=1.0
-						+tmp1*2.0*njac[k][2][2]
-						+tmp1*2.0*dz3;
-					lhs[k][BB][3][2]=tmp1*2.0*njac[k][3][2];
-					lhs[k][BB][4][2]=tmp1*2.0*njac[k][4][2];
-					lhs[k][BB][0][3]=tmp1*2.0*njac[k][0][3];
-					lhs[k][BB][1][3]=tmp1*2.0*njac[k][1][3];
-					lhs[k][BB][2][3]=tmp1*2.0*njac[k][2][3];
-					lhs[k][BB][3][3]=1.0
-						+tmp1*2.0*njac[k][3][3]
-						+tmp1*2.0*dz4;
-					lhs[k][BB][4][3]=tmp1*2.0*njac[k][4][3];
-					lhs[k][BB][0][4]=tmp1*2.0*njac[k][0][4];
-					lhs[k][BB][1][4]=tmp1*2.0*njac[k][1][4];
-					lhs[k][BB][2][4]=tmp1*2.0*njac[k][2][4];
-					lhs[k][BB][3][4]=tmp1*2.0*njac[k][3][4];
-					lhs[k][BB][4][4]=1.0
-						+tmp1*2.0*njac[k][4][4] 
-						+tmp1*2.0*dz5;
-					lhs[k][CC][0][0]=tmp2*fjac[k+1][0][0]
-						-tmp1*njac[k+1][0][0]
-						-tmp1*dz1;
-					lhs[k][CC][1][0]=tmp2*fjac[k+1][1][0]
-						-tmp1*njac[k+1][1][0];
-					lhs[k][CC][2][0]=tmp2*fjac[k+1][2][0]
-						-tmp1*njac[k+1][2][0];
-					lhs[k][CC][3][0]=tmp2*fjac[k+1][3][0]
-						-tmp1*njac[k+1][3][0];
-					lhs[k][CC][4][0]=tmp2*fjac[k+1][4][0]
-						-tmp1*njac[k+1][4][0];
-					lhs[k][CC][0][1]=tmp2*fjac[k+1][0][1]
-						-tmp1*njac[k+1][0][1];
-					lhs[k][CC][1][1]=tmp2*fjac[k+1][1][1]
-						-tmp1*njac[k+1][1][1]
-						-tmp1*dz2;
-					lhs[k][CC][2][1]=tmp2*fjac[k+1][2][1]
-						-tmp1*njac[k+1][2][1];
-					lhs[k][CC][3][1]=tmp2*fjac[k+1][3][1]
-						-tmp1*njac[k+1][3][1];
-					lhs[k][CC][4][1]=tmp2*fjac[k+1][4][1]
-						-tmp1*njac[k+1][4][1];
-					lhs[k][CC][0][2]=tmp2*fjac[k+1][0][2]
-						-tmp1*njac[k+1][0][2];
-					lhs[k][CC][1][2]= tmp2*fjac[k+1][1][2]
-						-tmp1*njac[k+1][1][2];
-					lhs[k][CC][2][2]=tmp2*fjac[k+1][2][2]
-						-tmp1*njac[k+1][2][2]
-						-tmp1*dz3;
-					lhs[k][CC][3][2]=tmp2*fjac[k+1][3][2]
-						-tmp1*njac[k+1][3][2];
-					lhs[k][CC][4][2]=tmp2*fjac[k+1][4][2]
-						-tmp1*njac[k+1][4][2];					
-					lhs[k][CC][0][3]=tmp2*fjac[k+1][0][3]
-						-tmp1*njac[k+1][0][3];
-					lhs[k][CC][1][3]=tmp2*fjac[k+1][1][3]
-						-tmp1*njac[k+1][1][3];
-					lhs[k][CC][2][3]=tmp2*fjac[k+1][2][3]
-						-tmp1*njac[k+1][2][3];
-					lhs[k][CC][3][3]=tmp2*fjac[k+1][3][3]
-						-tmp1*njac[k+1][3][3]
-						-tmp1*dz4;
-					lhs[k][CC][4][3]=tmp2*fjac[k+1][4][3]
-						-tmp1*njac[k+1][4][3];
-					lhs[k][CC][0][4]=tmp2*fjac[k+1][0][4]
-						-tmp1*njac[k+1][0][4];
-					lhs[k][CC][1][4]=tmp2*fjac[k+1][1][4]
-						-tmp1*njac[k+1][1][4];
-					lhs[k][CC][2][4]=tmp2*fjac[k+1][2][4]
-						-tmp1*njac[k+1][2][4];
-					lhs[k][CC][3][4]=tmp2*fjac[k+1][3][4]
-						-tmp1*njac[k+1][3][4];
-					lhs[k][CC][4][4]=tmp2*fjac[k+1][4][4]
-						-tmp1*njac[k+1][4][4]
-						-tmp1*dz5;
-				}
-				/*
-				 * ---------------------------------------------------------------------
-				 * performs guaussian elimination on this cell.
+				 * -------------------------------------------------------------------
+				 * subtract A*lhs_vector(k-1) from lhs_vector(k)
 				 *  
-				 * assumes that unpacking routines for non-first cells 
-				 * preload c' and rhs' from previous cell.
-				 *  
-				 * assumed send happens outside this routine, but that
-				 * c'(KMAX) and rhs'(KMAX) will be sent to next cell.
-				 * ---------------------------------------------------------------------
-				 * outer most do loops - sweeping in i direction
-				 * ---------------------------------------------------------------------
-				 * multiply c(i,j,0) by b_inverse and copy back to c
-				 * multiply rhs(0) by b_inverse(0) and copy to rhs
-				 * ---------------------------------------------------------------------
+				 * rhs(k) = rhs(k) - A*rhs(k-1)
+				 * -------------------------------------------------------------------
 				 */
-				binvcrhs(lhs[0][BB], lhs[0][CC], rhs[0][j][i]);
+				matvec_sub(lhs[k][AA], rhs[k-1][j][i], rhs[k][j][i]);
 				/*
-				 * ---------------------------------------------------------------------
-				 * begin inner most do loop
-				 * do all the elements of the cell unless last 
-				 * ---------------------------------------------------------------------
+				 * -------------------------------------------------------------------
+				 * B(k) = B(k) - C(k-1)*A(k)
+				 * matmul_sub(aa,i,j,k,c,cc,i,j,k-1,c,bb,i,j,k)
+				 * --------------------------------------------------------------------
 				 */
-				for(k=1; k<=ksize-1; k++){
-					/*
-					 * -------------------------------------------------------------------
-					 * subtract A*lhs_vector(k-1) from lhs_vector(k)
-					 *  
-					 * rhs(k) = rhs(k) - A*rhs(k-1)
-					 * -------------------------------------------------------------------
-					 */
-					matvec_sub(lhs[k][AA], rhs[k-1][j][i], rhs[k][j][i]);
-					/*
-					 * -------------------------------------------------------------------
-					 * B(k) = B(k) - C(k-1)*A(k)
-					 * matmul_sub(aa,i,j,k,c,cc,i,j,k-1,c,bb,i,j,k)
-					 * --------------------------------------------------------------------
-					 */
-					matmul_sub(lhs[k][AA], lhs[k-1][CC], lhs[k][BB]);
-					/*
-					 * -------------------------------------------------------------------
-					 * multiply c(i,j,k) by b_inverse and copy back to c
-					 * multiply rhs(i,j,1) by b_inverse(i,j,1) and copy to rhs
-					 * -------------------------------------------------------------------
-					 */
-					binvcrhs(lhs[k][BB], lhs[k][CC], rhs[k][j][i]);
-				}
+				matmul_sub(lhs[k][AA], lhs[k-1][CC], lhs[k][BB]);
 				/*
-				 * ---------------------------------------------------------------------
-				 * now finish up special cases for last cell
-				 * ---------------------------------------------------------------------
-				 * rhs(ksize) = rhs(ksize) - A*rhs(ksize-1)
-				 * ---------------------------------------------------------------------
+				 * -------------------------------------------------------------------
+				 * multiply c(i,j,k) by b_inverse and copy back to c
+				 * multiply rhs(i,j,1) by b_inverse(i,j,1) and copy to rhs
+				 * -------------------------------------------------------------------
 				 */
-				matvec_sub(lhs[ksize][AA], rhs[ksize-1][j][i], rhs[ksize][j][i]);
-				/*
-				 * ---------------------------------------------------------------------
-				 * B(ksize) = B(ksize) - C(ksize-1)*A(ksize)
-				 * matmul_sub(aa,i,j,ksize,c,
-				 * $ cc,i,j,ksize-1,c,bb,i,j,ksize)
-				 * ---------------------------------------------------------------------
-				 */
-				matmul_sub(lhs[ksize][AA], lhs[ksize-1][CC], lhs[ksize][BB]);
-				/*
-				 * ---------------------------------------------------------------------
-				 * multiply rhs(ksize) by b_inverse(ksize) and copy to rhs
-				 * ---------------------------------------------------------------------
-				 */
-				binvrhs(lhs[ksize][BB], rhs[ksize][j][i]);
-				/*
-				 * ---------------------------------------------------------------------
-				 * back solve: if last cell, then generate U(ksize)=rhs(ksize)
-				 * else assume U(ksize) is loaded in un pack backsub_info
-				 * so just use it
-				 * after u(kstart) will be sent to next cell
-				 * ---------------------------------------------------------------------
-				 */
-				for(k=ksize-1; k>=0; k--){
-					for(m=0; m<BLOCK_SIZE; m++){
-						for(n=0; n<BLOCK_SIZE; n++){
-							rhs[k][j][i][m]=rhs[k][j][i][m]-lhs[k][CC][n][m]*rhs[k+1][j][i][n];
-						}
+				binvcrhs(lhs[k][BB], lhs[k][CC], rhs[k][j][i]);
+			}
+			/*
+			 * ---------------------------------------------------------------------
+			 * now finish up special cases for last cell
+			 * ---------------------------------------------------------------------
+			 * rhs(ksize) = rhs(ksize) - A*rhs(ksize-1)
+			 * ---------------------------------------------------------------------
+			 */
+			matvec_sub(lhs[ksize][AA], rhs[ksize-1][j][i], rhs[ksize][j][i]);
+			/*
+			 * ---------------------------------------------------------------------
+			 * B(ksize) = B(ksize) - C(ksize-1)*A(ksize)
+			 * matmul_sub(aa,i,j,ksize,c,
+			 * $ cc,i,j,ksize-1,c,bb,i,j,ksize)
+			 * ---------------------------------------------------------------------
+			 */
+			matmul_sub(lhs[ksize][AA], lhs[ksize-1][CC], lhs[ksize][BB]);
+			/*
+			 * ---------------------------------------------------------------------
+			 * multiply rhs(ksize) by b_inverse(ksize) and copy to rhs
+			 * ---------------------------------------------------------------------
+			 */
+			binvrhs(lhs[ksize][BB], rhs[ksize][j][i]);
+			/*
+			 * ---------------------------------------------------------------------
+			 * back solve: if last cell, then generate U(ksize)=rhs(ksize)
+			 * else assume U(ksize) is loaded in un pack backsub_info
+			 * so just use it
+			 * after u(kstart) will be sent to next cell
+			 * ---------------------------------------------------------------------
+			 */
+			for(k=ksize-1; k>=0; k--){
+				for(m=0; m<BLOCK_SIZE; m++){
+					for(n=0; n<BLOCK_SIZE; n++){
+						rhs[k][j][i][m]=rhs[k][j][i][m]-lhs[k][CC][n][m]*rhs[k+1][j][i][n];
 					}
 				}
 			}
 		}
+	}
 	});
-
 	if(timeron){timer_stop(T_ZSOLVE);}
 }
