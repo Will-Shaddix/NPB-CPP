@@ -21,23 +21,29 @@ The original NPB 3.4.1 version belongs to:
 Authors of the C code:
 	M. Yarrow
 	H. Jin
-
-------------------------------------------------------------------------------
-
-The Intel TBB version is a parallel implementation of the serial C version
-Intel TBB version: https://github.com/GMAP/NPB-CPP/tree/master/NPB-TBB
-
-Authors of the Intel TBB code:
-	Júnior Löff <loffjh@gmail.com>
 	
+--------------------------------------------------------------------------
+
+Authors of the C++ code: 
+	Dalvan Griebler <dalvangriebler@gmail.com>
+	Gabriell Araujo <hexenoften@gmail.com>
+ 	Júnior Löff <loffjh@gmail.com>
+
+--------------------------------------------------------------------------
+
+The OpenCilk version is a parallel implementation of the serial C++ version
+OpenCilk version: https://github.com/GMAP/NPB-CPP/tree/master/NPB-CILK
+
+The OpenCilk code is derived from the Intel TBB version by Júnior Löff,
+with a new parallel counting sort: the TBB and OpenMP versions make
+threads wait for each other, which OpenCilk does not allow.
+Authors of the OpenCilk code:
+	William Shaddix
 */
 
-#include "thread"
-#include "tbb/parallel_for.h"
-#include "tbb/blocked_range.h"
-#include "tbb/task_scheduler_init.h"
-#include "tbb/mutex.h"
+
 #include "../common/npb-CPP.hpp"
+#include "../common/npb-cilk.hpp"
 #include "npbparams.hpp"
 
 #define T_BENCHMARKING (0)
@@ -168,14 +174,45 @@ INT_TYPE** key_buff1_aptr = NULL;
 #endif
 
 #ifdef USE_BUCKETS
-INT_TYPE** bucket_size; 
+#if defined(DO_NOT_ALLOCATE_ARRAYS_WITH_DYNAMIC_MEMORY_AND_AS_SINGLE_DIMENSION)
 INT_TYPE bucket_ptrs[NUM_BUCKETS];
+#else
+INT_TYPE (*bucket_ptrs)=(INT_TYPE*)malloc(sizeof(INT_TYPE)*(NUM_BUCKETS));
+#endif
 #endif
 
-int num_workers;
-tbb::mutex critical_section;
+/*****************************************************************/
+/* OpenCilk parallelization (DC-10)                              */
+/*                                                               */
+/* The keys are cut into NC fixed chunks; NC does not depend on  */
+/* the number of workers. Key generation, bucket counting and    */
+/* the scatter into buckets each run as one cilk_for over the    */
+/* chunks. The scatter places the keys of chunk 0 first, then    */
+/* chunk 1, and so on, inside every bucket, which is the order   */
+/* of the serial scatter, so key_buff2 and all ranks are exactly */
+/* those of NPB-SER. No strand ever waits for another one.       */
+/* Override NC with -DNPB_CILK_IS_NC=<n>.                        */
+/*****************************************************************/
+#ifndef NPB_CILK_IS_NC
+#define NPB_CILK_IS_NC 256
+#endif
+#define NC (NPB_CILK_IS_NC)
 
-pthread_barrier_t worker_barrier; 
+#ifdef USE_BUCKETS
+/* chunk_bucket[b*NC + c]: keys of chunk c in bucket b (bucket-major); */
+/* after the prefix sum, the offset of chunk c inside bucket b         */
+INT_TYPE* chunk_bucket;
+INT_TYPE (*bucket_start)=(INT_TYPE*)malloc(sizeof(INT_TYPE)*(NUM_BUCKETS));
+#endif
+
+/* key range [*k1, *k2) of chunk c; the same split as find_my_seed */
+static inline void chunk_range(int c, INT_TYPE* k1, INT_TYPE* k2){
+	INT_TYPE mq = (NUM_KEYS + NC - 1) / NC;
+	*k1 = mq * c;
+	if(*k1 > NUM_KEYS){*k1 = NUM_KEYS;}
+	*k2 = *k1 + mq;
+	if(*k2 > NUM_KEYS){*k2 = NUM_KEYS;}
+}
 
 /**********************/
 /* Partial verif info */
@@ -239,15 +276,6 @@ int main(int argc, char** argv){
 	double timecounter;
 	FILE* fp;
 
-	if(const char * nw = std::getenv("TBB_NUM_THREADS")) {
-        num_workers = atoi(nw);
-    } else {
-        num_workers = 1;
-    }
-    
-    tbb::task_scheduler_init init(num_workers);
-	pthread_barrier_init(&worker_barrier,NULL,num_workers);
-	
 	/* Initialize timers */
 	timer_on = 0;            
 	if((fp = fopen("timer.flag", "r")) != NULL){
@@ -294,7 +322,7 @@ int main(int argc, char** argv){
 		};        
 
 	/* Printout initial NPB info */
-	printf("\n\n NAS Parallel Benchmarks 4.1 Parallel C++ version with Intel TBB - IS Benchmark\n\n");
+	printf("\n\n NAS Parallel Benchmarks 4.1 Parallel C++ version with OpenCilk - IS Benchmark\n\n");
 	printf(" Size:  %ld  (class %c)\n", (long)TOTAL_KEYS, CLASS);
 	printf(" Iterations:   %d\n", MAX_ITERATIONS);
 	printf( "\n" );
@@ -319,6 +347,7 @@ int main(int argc, char** argv){
 
 	/* Start timer */             
 	timer_start( T_BENCHMARKING );
+	NPB_WSP_BEGIN();
 
 	/* This is the main iteration */
 	for(iteration=1; iteration<=MAX_ITERATIONS; iteration++){
@@ -328,6 +357,7 @@ int main(int argc, char** argv){
 
 	/* End of timing, obtain maximum time of all processors */
 	timer_stop( T_BENCHMARKING );
+	NPB_WSP_END("is");
 	timecounter = timer_read( T_BENCHMARKING );
 
 	/* This tests that keys are in sequence: sorting of last ranked key seq */
@@ -340,7 +370,6 @@ int main(int argc, char** argv){
 
 	/* The final printout */
 	if(passed_verification != 5*MAX_ITERATIONS + 1){passed_verification = 0;}
-	setenv("TBB_NUM_THREADS","1",0);
 	c_print_results((char*)"IS",
 			CLASS,
 			(int)(TOTAL_KEYS/64),
@@ -355,7 +384,7 @@ int main(int argc, char** argv){
 			(char*)COMPILETIME,
 			(char*)COMPILERVERSION,
 			(char*)LIBVERSION,
-			std::getenv("TBB_NUM_THREADS"),
+			npb_cilk::nworkers_string(),
 			(char*)CS1,
 			(char*)CS2,
 			(char*)CS3,
@@ -386,27 +415,15 @@ int main(int argc, char** argv){
 }
 
 void alloc_key_buff(){
-	INT_TYPE i;
-	int num_procs;
-
-	num_procs = num_workers;
-
 #ifdef USE_BUCKETS
-	bucket_size = (INT_TYPE**)alloc_mem(sizeof(INT_TYPE*)*num_procs);
+	chunk_bucket = (INT_TYPE*)alloc_mem(sizeof(INT_TYPE)*NUM_BUCKETS*NC);
 
-	for(i = 0; i < num_procs; i++){
-		bucket_size[i] = (INT_TYPE*)alloc_mem(sizeof(INT_TYPE)*NUM_BUCKETS);
-	}
-
-	for( i=0; i<NUM_KEYS; i++ )
+	cilk_for( INT_TYPE i=0; i<NUM_KEYS; i++ )
 		key_buff2[i] = 0;
 #else /*USE_BUCKETS*/
-	key_buff1_aptr = (INT_TYPE**)alloc_mem(sizeof(INT_TYPE*)*num_procs);
+	key_buff1_aptr = (INT_TYPE**)alloc_mem(sizeof(INT_TYPE*));
 
 	key_buff1_aptr[0] = key_buff1;
-	for(i = 1; i < num_procs; i++) {
-		key_buff1_aptr[i] = (INT_TYPE *)alloc_mem(sizeof(INT_TYPE) * MAX_KEY);
-	}
 #endif /*USE_BUCKETS*/
 }
 
@@ -428,43 +445,32 @@ void* alloc_mem(size_t size){
 /*****************************************************************/
 void create_seq(double seed,
 		double a){
+	/* one random subsequence per chunk, as NPB-OMP does per thread */
+	cilk_for(int c = 0; c < NC; c++){
+		double x, s;
+		INT_TYPE i, k;
 
-	tbb::parallel_for(tbb::blocked_range<size_t>(0,num_workers),[&](const tbb::blocked_range<size_t>& r){
-		int worker_id;
-		for(worker_id=r.begin(); worker_id != r.end(); worker_id++){
-			double x, s;
-			INT_TYPE i, k;
+		INT_TYPE k1, k2;
+		double an = a;
 
-			INT_TYPE k1, k2;
-			double an = a;
-			int myid, num_procs;
-			INT_TYPE mq;
+		chunk_range(c, &k1, &k2);
 
-			myid = worker_id;
-			num_procs = num_workers;
+		s = find_my_seed( c, 
+				NC,
+				(long)4*NUM_KEYS,
+				seed,
+				an );
 
-			mq = (NUM_KEYS + num_procs - 1) / num_procs;
-			k1 = mq * myid;
-			k2 = k1 + mq;
-			if ( k2 > NUM_KEYS ) k2 = NUM_KEYS;
+		k = MAX_KEY/4;
 
-			s = find_my_seed( myid, 
-					num_procs,
-					(long)4*NUM_KEYS,
-					seed,
-					an );
-
-			k = MAX_KEY/4;
-
-			for(i=k1; i<k2; i++){
-				x = randlc(&s, an);
-				x += randlc(&s, an);
-				x += randlc(&s, an);
-				x += randlc(&s, an);
-				key_array[i] = k*x;
-			}
+		for(i=k1; i<k2; i++){
+			x = randlc(&s, an);
+			x += randlc(&s, an);
+			x += randlc(&s, an);
+			x += randlc(&s, an);
+			key_array[i] = k*x;
 		}
-	});
+	}
 }
 
 /*****************************************************************/
@@ -527,16 +533,14 @@ void full_verify(){
 
 #ifdef USE_BUCKETS
 	/* Buckets are already sorted. Sorting keys within each bucket */
-	tbb::parallel_for(tbb::blocked_range<size_t>(0,NUM_BUCKETS),[&](const tbb::blocked_range<size_t>& r){
-		INT_TYPE j,i,k,k1;
-		for(j=r.begin(); j != r.end(); j++){
-			k1 = (j > 0)? bucket_ptrs[j-1] : 0;
-			for ( i = k1; i < bucket_ptrs[j]; i++ ) {
-				k = --key_buff_ptr_global[key_buff2[i]];
-				key_array[k] = key_buff2[i];
-			}
+	/* (in parallel: the keys of a bucket and their ranks are its own) */
+	cilk_for( int jb=0; jb< NUM_BUCKETS; jb++ ) {
+		INT_TYPE kb1 = (jb > 0)? bucket_ptrs[jb-1] : 0;
+		for ( INT_TYPE ib = kb1; ib < bucket_ptrs[jb]; ib++ ) {
+			INT_TYPE kk = --key_buff_ptr_global[key_buff2[ib]];
+			key_array[kk] = key_buff2[ib];
 		}
-	});
+	}
 #else    
 	for( i=0; i<NUM_KEYS; i++ )
 		key_buff2[i] = key_array[i];
@@ -555,22 +559,12 @@ void full_verify(){
 #endif
 
 	/* Confirm keys correctly sorted: count incorrectly sorted keys, if any */
-	j = 0;
-
-	tbb::parallel_for(tbb::blocked_range<size_t>(1,NUM_KEYS),[&](const tbb::blocked_range<size_t>& r){
-		INT_TYPE j_worker,i;
-		j_worker = 0;
-
-		for(i=r.begin(); i != r.end(); i++){
-			if( key_array[i-1] > key_array[i] )
-				j_worker++;
-		}
-
-		critical_section.lock();
-			j += j_worker;
-        critical_section.unlock();
+	j = npb_cilk::reduce<INT_TYPE>(1, NUM_KEYS,
+			[&](long ib, long ie, INT_TYPE& acc){
+		for( INT_TYPE ii=ib; ii<ie; ii++ )
+			if( key_array[ii-1] > key_array[ii] )
+				acc++;
 	});
-
 	if( j != 0 )
 		printf( "Full_verify: number of keys out of sort: %ld\n", (long)j );
 	else
@@ -606,103 +600,88 @@ void rank(int iteration){
 #endif
 	key_buff_ptr = key_buff1;
 
-	INT_TYPE *work_buff, m, k1, k2;
-	int myid = 0, num_procs = 1;
-
 	/* Bucket sort is known to improve cache performance on some */
 	/* cache based systems.  But the actual performance may depend */
 	/* on cache size, problem size. */
 #ifdef USE_BUCKETS
-	tbb::parallel_for(tbb::blocked_range<size_t>(0,num_workers),[&](const tbb::blocked_range<size_t>& r){
-		int worker_id;
-		INT_TYPE i, k, j;
-		INT_TYPE *work_buff, m, k1, k2;
-		INT_TYPE bucket_ptrs_worker[NUM_BUCKETS];
-	
-		for(worker_id=r.begin(); worker_id != r.end(); worker_id++){
-			work_buff = bucket_size[worker_id];
+	/* Phase 1: determine the number of keys of each chunk in each bucket */
+	cilk_for( int c=0; c<NC; c++ ){
+		INT_TYPE count[NUM_BUCKETS];
+		INT_TYPE i, k1, k2;
+		for( i=0; i<NUM_BUCKETS; i++ )
+			count[i] = 0;
+		chunk_range(c, &k1, &k2);
+		for( i=k1; i<k2; i++ )
+			count[key_array[i] >> shift]++;
+		for( i=0; i<NUM_BUCKETS; i++ )
+			chunk_bucket[i*NC + c] = count[i];
+	}
 
-			/* Initialize */
-			for( i=0; i<NUM_BUCKETS; i++ )  
-				work_buff[i] = 0;
-
-			int chunk = NUM_KEYS/num_workers;
-			int residual = NUM_KEYS%num_workers;
-
-			int ist_worker = worker_id*chunk + ((residual>1 && (worker_id<residual)) ? worker_id : residual);
-			int iend_worker = worker_id*chunk + chunk + ((residual>1 && (worker_id<residual)) ? worker_id+1 : residual);
-
-
-			if(worker_id==0) ist_worker = 0;
-			if(worker_id==num_workers-1) iend_worker = NUM_KEYS;
-
-			/* Determine the number of keys in each bucket */
-			for(i=ist_worker; i<iend_worker; i++)
-				work_buff[key_array[i] >> shift]++;
-
-			pthread_barrier_wait(&worker_barrier);
-
-			/* Accumulative bucket sizes are the bucket pointers. */
-			/* These are global sizes accumulated upon to each bucket */
-			bucket_ptrs_worker[0] = 0;
-			for( k=0; k< worker_id; k++ )  
-				bucket_ptrs_worker[0] += bucket_size[k][0];
-
-			for( i=1; i< NUM_BUCKETS; i++ ) { 
-				bucket_ptrs_worker[i] = bucket_ptrs_worker[i-1];
-				for( k=0; k< worker_id; k++ )
-					bucket_ptrs_worker[i] += bucket_size[k][i];
-				for( k=worker_id; k< num_workers; k++ )
-					bucket_ptrs_worker[i] += bucket_size[k][i-1];
-			}
-
-			/* Sort into appropriate bucket */
-			for(i=ist_worker; i<iend_worker; i++){
-				k = key_array[i];
-				key_buff2[bucket_ptrs_worker[k >> shift]++] = k;
-			}
-
-			/* The bucket pointers now point to the final accumulated sizes */
-			if (worker_id == 0) {
-				for( i=0; i< NUM_BUCKETS; i++ ){
-		        	bucket_ptrs[i] = bucket_ptrs_worker[i];
-					for( k=worker_id+1; k< num_workers; k++ )
-						bucket_ptrs[i] += bucket_size[k][i];
-				}
-			}
+	/* Phase 2: prefix sums, bucket-major. Inside each bucket the */
+	/* chunks come in order; bucket_ptrs[b] is the end of bucket b */
+	cilk_for( int b=0; b<NUM_BUCKETS; b++ ){
+		INT_TYPE* row = &chunk_bucket[(long)b*NC];
+		INT_TYPE sum = 0, t;
+		for( int c=0; c<NC; c++ ){
+			t = row[c];
+			row[c] = sum;
+			sum += t;
 		}
-	});
+		bucket_start[b] = sum; /* bucket size, for now */
+	}
+	{
+		INT_TYPE start = 0, t;
+		for( i=0; i<NUM_BUCKETS; i++ ){
+			t = bucket_start[i];
+			bucket_start[i] = start;
+			start += t;
+			bucket_ptrs[i] = start;
+		}
+	}
+
+	/* Phase 3: sort into appropriate bucket. Stable: within a */
+	/* bucket the keys keep their order in key_array */
+	cilk_for( int c=0; c<NC; c++ ){
+		INT_TYPE ptr[NUM_BUCKETS];
+		INT_TYPE i, k, k1, k2;
+		for( i=0; i<NUM_BUCKETS; i++ )
+			ptr[i] = bucket_start[i] + chunk_bucket[i*NC + c];
+		chunk_range(c, &k1, &k2);
+		for( i=k1; i<k2; i++ ){
+			k = key_array[i];
+			key_buff2[ptr[k >> shift]++] = k;
+		}
+	}
 
 	/* Now, buckets are sorted.  We only need to sort keys inside */
 	/* each bucket, which can be done in parallel.  Because the distribution */
-	/* of the number of keys in the buckets is Gaussian, the use of */
-	/* a dynamic schedule should improve load balance, thus, performance */
-	tbb::parallel_for(tbb::blocked_range<size_t>(0,NUM_BUCKETS),[&](const tbb::blocked_range<size_t>& r){
-		INT_TYPE i;
-		INT_TYPE m, k1, k2, k;
-
-		for(i=r.begin(); i != r.end(); i++){
-			/* Clear the work array section associated with each bucket */
-			k1 = i * num_bucket_keys;
-			k2 = k1 + num_bucket_keys;
-			for ( k = k1; k < k2; k++ )
-				key_buff_ptr[k] = 0;
-			/* Ranking of all keys occurs in this section: */
-			/* In this section, the keys themselves are used as their */
-			/* own indexes to determine how many of each there are: their */
-			/* individual population */
-			m = (i > 0)? bucket_ptrs[i-1] : 0;
-			for ( k = m; k < bucket_ptrs[i]; k++ )
-				key_buff_ptr[key_buff_ptr2[k]]++; /* Now they have individual key population */
-			/* To obtain ranks of each key, successively add the individual key */
-			/* population, not forgetting to add m, the total of lesser keys, */
-			/* to the first key population */
-			key_buff_ptr[k1] += m;
-			for ( k = k1+1; k < k2; k++ )
-				key_buff_ptr[k] += key_buff_ptr[k-1];
-		}
-	});
+	/* of the number of keys in the buckets is Gaussian, the */
+	/* work stealing of cilk_for balances the load. */
+	/* Phase 4: the NPB-SER ranking, one bucket per iteration */
+	cilk_for( int ib=0; ib< NUM_BUCKETS; ib++ ) {
+		INT_TYPE k, m, k1, k2;
+		/* Clear the work array section associated with each bucket */
+		k1 = ib * num_bucket_keys;
+		k2 = k1 + num_bucket_keys;
+		for ( k = k1; k < k2; k++ )
+			key_buff_ptr[k] = 0;
+		/* Ranking of all keys occurs in this section: */
+		/* In this section, the keys themselves are used as their */
+		/* own indexes to determine how many of each there are: their */
+		/* individual population */
+		m = (ib > 0)? bucket_ptrs[ib-1] : 0;
+		for ( k = m; k < bucket_ptrs[ib]; k++ )
+			key_buff_ptr[key_buff_ptr2[k]]++; /* Now they have individual key population */
+		/* To obtain ranks of each key, successively add the individual key */
+		/* population, not forgetting to add m, the total of lesser keys, */
+		/* to the first key population */
+		key_buff_ptr[k1] += m;
+		for ( k = k1+1; k < k2; k++ )
+			key_buff_ptr[k] += key_buff_ptr[k-1];
+	}
 #else /*USE_BUCKETS*/
+	INT_TYPE *work_buff;
+	int myid = 0, num_procs = 1;
 	work_buff = key_buff1_aptr[myid];
 	/* Clear the work array */
 	for( i=0; i<MAX_KEY; i++ )
