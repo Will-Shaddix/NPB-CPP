@@ -44,6 +44,7 @@ This header holds the helpers shared by the OpenCilk benchmarks:
 
   npb_cilk::reduce<T, Op>(lo, hi, body)   deterministic block reduction
   npb_cilk::sum(lo, hi, body)             reduce<double, op_plus>
+  npb_cilk::for_blocks(lo, hi, body)      parallel loop over fixed blocks
   npb_cilk::nworkers_string()             worker count for the banner
   NPB_WSP_BEGIN() / NPB_WSP_END(tag)      Cilkscale work/span probes
 */
@@ -151,6 +152,32 @@ static T reduce(long lo, long hi, Body body){
 	}
 	return total;
 #endif
+}
+
+/*
+ * --------------------------------------------------------------------
+ * for_blocks: parallel loop over [lo, hi) cut into the same fixed
+ * blocks as reduce, min(NPB_CILK_NBLOCKS, hi-lo) of them.
+ *
+ * body(begin, end) runs the NPB-SER loop over [begin, end). Use it
+ * when an iteration needs scratch too large for a Cilk fiber stack
+ * (1 MiB by default): body allocates the scratch on the heap once
+ * per block and frees it at the end (DC-8). Writes from different
+ * blocks must not overlap.
+ * --------------------------------------------------------------------
+ */
+template<class Body>
+static void for_blocks(long lo, long hi, Body body){
+	const long n = hi - lo;
+	if(n <= 0){return;}
+	const long nb = n < (long)NPB_CILK_NBLOCKS ? n : (long)NPB_CILK_NBLOCKS;
+	if(nb == 1){
+		body(lo, hi);
+		return;
+	}
+	cilk_for(long b = 0; b < nb; b++){
+		body(block_begin(lo, n, nb, b), block_begin(lo, n, nb, b+1));
+	}
 }
 
 /* convenience: sum of doubles */

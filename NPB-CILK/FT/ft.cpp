@@ -33,7 +33,6 @@ The original NPB 3.4.1 version was written in Fortran and belongs to:
 Authors of the Fortran code:
 	D. Bailey
 	W. Saphir
-	H. Jin
 
 ------------------------------------------------------------------------------
 
@@ -47,20 +46,16 @@ Authors of the C++ code:
 
 ------------------------------------------------------------------------------
 
-The Intel TBB version is a parallel implementation of the serial C++ version
-Intel TBB version: https://github.com/GMAP/NPB-CPP/tree/master/NPB-TBB
+The OpenCilk version is a parallel implementation of the serial C++ version
+OpenCilk version: https://github.com/GMAP/NPB-CPP/tree/master/NPB-CILK
 
-Authors of the Intel TBB code:
-	Júnior Löff <loffjh@gmail.com>
-	
+The OpenCilk code is derived from the Intel TBB version by Júnior Löff.
+Authors of the OpenCilk code:
+	William Shaddix
 */
 
-#include "tbb/parallel_for.h"
-#include "tbb/parallel_reduce.h"
-#include "tbb/blocked_range.h"
-#include "tbb/task_scheduler_init.h"
-#include "tbb/mutex.h"
 #include "../common/npb-CPP.hpp"
+#include "../common/npb-cilk.hpp"
 #include "npbparams.hpp"
 
 /*
@@ -160,31 +155,61 @@ static int niter;
 static boolean timers_enabled;
 static boolean debug;
 
+/*
+ * ---------------------------------------------------------------------
+ * scratch for the 1-D FFTs: y1 and y2 as in NPB-SER's fft(), each
+ * MAXDIM*FFTBLOCKPAD complex numbers. with the default FFTBLOCKPAD=1
+ * that is 32 KB each at class D, but with the NPB reference blocking
+ * (FFTBLOCKPAD=34) it is 1.1 MB each, more than a Cilk fiber stack
+ * (1 MiB). so every block of the cffts loops allocates its own pair
+ * on the heap (DC-8).
+ * new[]/delete[] rather than malloc/free: Cilksan (OpenCilk 3.0) does
+ * not see a malloc/free pair whose buffer never leaves the inlined
+ * block body, and then reports the reuse of a freed address by the
+ * next block as a race. new[] of this plain struct does not
+ * initialize either, so the cost is the same.
+ * ---------------------------------------------------------------------
+ */
+struct fft_scratch{
+	dcomplex* buf;
+	dcomplex (*y1)[FFTBLOCKPAD];
+	dcomplex (*y2)[FFTBLOCKPAD];
+	fft_scratch(){
+		buf = new dcomplex[2*MAXDIM*FFTBLOCKPAD];
+		y1 = (dcomplex(*)[FFTBLOCKPAD])buf;
+		y2 = (dcomplex(*)[FFTBLOCKPAD])(buf + MAXDIM*FFTBLOCKPAD);
+	}
+	~fft_scratch(){delete[] buf;}
+	fft_scratch(const fft_scratch&) = delete;
+	fft_scratch& operator=(const fft_scratch&) = delete;
+};
+
+/* checksum partial: complex sum, combined with dcomplex_add */
+struct cplx_add{
+	static void apply(dcomplex& into, const dcomplex& from){
+		into = dcomplex_add(into, from);
+	}
+};
+
 /* function prototypes */
 static void cffts1(int is,
 		int d1,
 		int d2,
 		int d3,
 		void* pointer_x,
-		void* pointer_xout,
-		dcomplex y1[][FFTBLOCKPAD],
-		dcomplex y2[][FFTBLOCKPAD]);
+		void* pointer_xout);
 static void cffts2(int is,
 		int d1,
 		int d2,
 		int d3,
 		void* pointer_x,
-		void* pointer_xout,
-		dcomplex y1[][FFTBLOCKPAD],
-		dcomplex y2[][FFTBLOCKPAD]);
+		void* pointer_xout);
 static void cffts3(int is,
 		int d1,
 		int d2,
 		int d3,
 		void* pointer_x,
-		void* pointer_xout,
-		dcomplex y1[][FFTBLOCKPAD],
-		dcomplex y2[][FFTBLOCKPAD]);
+		void* pointer_xout);
 static void cfftz(int is,
 		int m,
 		int n,
@@ -241,8 +266,6 @@ static void verify(int d1,
 		boolean* verified,
 		char* class_npb);
 
-tbb::mutex critical_section;
-
 /* ft */
 int main(int argc, char **argv){
 #if defined(DO_NOT_ALLOCATE_ARRAYS_WITH_DYNAMIC_MEMORY_AND_AS_SINGLE_DIMENSION)
@@ -253,15 +276,6 @@ int main(int argc, char **argv){
 	double total_time, mflops;
 	boolean verified;
 	char class_npb;
-
-	int num_workers;
-    if(const char * nw = std::getenv("TBB_NUM_THREADS")) {
-        num_workers = atoi(nw);
-    } else {
-        num_workers = 1;
-    }
-    
-    tbb::task_scheduler_init init(num_workers);
 
 	/*
 	 * ---------------------------------------------------------------------
@@ -291,6 +305,7 @@ int main(int argc, char **argv){
 	}
 
 	timer_start(T_TOTAL);
+	NPB_WSP_BEGIN();
 	if(timers_enabled==TRUE){timer_start(T_SETUP);}
 
 	compute_indexmap(twiddle, dims[0], dims[1], dims[2]);
@@ -319,6 +334,7 @@ int main(int argc, char **argv){
 	verify(NX, NY, NZ, niter, &verified, &class_npb);
 
 	timer_stop(T_TOTAL);
+	NPB_WSP_END("ft");
 	total_time = timer_read(T_TOTAL);
 
 	if(total_time != 0.0){
@@ -329,7 +345,6 @@ int main(int argc, char **argv){
 	}else{
 		mflops = 0.0;
 	}
-	setenv("TBB_NUM_THREADS","1",0);
 	c_print_results((char*)"FT",
 			class_npb,
 			NX,
@@ -344,7 +359,7 @@ int main(int argc, char **argv){
 			(char*)COMPILETIME,
 			(char*)COMPILERVERSION,
 			(char*)LIBVERSION,
-			std::getenv("TBB_NUM_THREADS"),
+			npb_cilk::nworkers_string(),
 			(char*)CS1,
 			(char*)CS2,
 			(char*)CS3,
@@ -362,25 +377,21 @@ static void cffts1(int is,
 		int d2,
 		int d3,
 		void* pointer_x,
-		void* pointer_xout,
-		dcomplex y1[][FFTBLOCKPAD],
-		dcomplex y2[][FFTBLOCKPAD]){
+		void* pointer_xout){
 	dcomplex (*x)[NY][NX] = (dcomplex(*)[NY][NX])pointer_x;
 	dcomplex (*xout)[NY][NX] = (dcomplex(*)[NY][NX])pointer_xout;
 
 	int logd1;
-	int i, j, k, jj;
 
 	logd1 = ilog2(d1);
 
 	if(timers_enabled){timer_start(T_FFTX);}
-
-	tbb::parallel_for(tbb::blocked_range<size_t>(0, d3), [&](const tbb::blocked_range<size_t>& r){
-    	dcomplex y1[NX][FFTBLOCKPAD];
-        dcomplex y2[NX][FFTBLOCKPAD];
-        int i, j, k, jj;
-
-		for(k = r.begin(); k != r.end(); k++) {
+	npb_cilk::for_blocks(0, d3, [&](long kb, long ke){
+		fft_scratch sc;
+		dcomplex (*y1)[FFTBLOCKPAD] = sc.y1;
+		dcomplex (*y2)[FFTBLOCKPAD] = sc.y2;
+		int i, j, k, jj;
+		for(k=kb; k<ke; k++){
 			for(jj=0; jj<=d2-FFTBLOCK; jj+=FFTBLOCK){
 				for(j=0; j<FFTBLOCK; j++){
 					for(i=0; i<d1; i++){
@@ -396,7 +407,6 @@ static void cffts1(int is,
 			}
 		}
 	});
-
 	if(timers_enabled){timer_stop(T_FFTX);}
 }
 
@@ -405,25 +415,21 @@ static void cffts2(int is,
 		int d2,
 		int d3,
 		void* pointer_x,
-		void* pointer_xout,
-		dcomplex y1[][FFTBLOCKPAD],
-		dcomplex y2[][FFTBLOCKPAD]){
+		void* pointer_xout){
 	dcomplex (*x)[NY][NX] = (dcomplex(*)[NY][NX])pointer_x;
 	dcomplex (*xout)[NY][NX] = (dcomplex(*)[NY][NX])pointer_xout;
 
 	int logd2;
-	int i, j, k, ii;
 
 	logd2 = ilog2(d2);
 
 	if(timers_enabled){timer_start(T_FFTY);}
-	
-	tbb::parallel_for(tbb::blocked_range<size_t>(0, d3), [&](const tbb::blocked_range<size_t>& r){
-    	dcomplex y1[NX][FFTBLOCKPAD];
-        dcomplex y2[NX][FFTBLOCKPAD];
-        int i, j, k, ii;
-
-		for(k = r.begin(); k != r.end(); k++) {
+	npb_cilk::for_blocks(0, d3, [&](long kb, long ke){
+		fft_scratch sc;
+		dcomplex (*y1)[FFTBLOCKPAD] = sc.y1;
+		dcomplex (*y2)[FFTBLOCKPAD] = sc.y2;
+		int i, j, k, ii;
+		for(k=kb; k<ke; k++){
 			for(ii=0; ii<=d1-FFTBLOCK; ii+=FFTBLOCK){
 				for(j=0; j<d2; j++){
 					for(i=0; i<FFTBLOCK; i++){
@@ -439,7 +445,6 @@ static void cffts2(int is,
 			}
 		}
 	});
-
 	if(timers_enabled){timer_stop(T_FFTY);}
 }
 
@@ -448,24 +453,21 @@ static void cffts3(int is,
 		int d2,
 		int d3,
 		void* pointer_x,
-		void* pointer_xout,
-		dcomplex y1[][FFTBLOCKPAD],
-		dcomplex y2[][FFTBLOCKPAD]){
+		void* pointer_xout){
 	dcomplex (*x)[NY][NX] = (dcomplex(*)[NY][NX])pointer_x;
 	dcomplex (*xout)[NY][NX] = (dcomplex(*)[NY][NX])pointer_xout;
 
 	int logd3;
-	int i, j, k, ii;
 
 	logd3 = ilog2(d3);
 
 	if(timers_enabled){timer_start(T_FFTZ);}
-	tbb::parallel_for(tbb::blocked_range<size_t>(0, d2), [&](const tbb::blocked_range<size_t>& r){
-    	dcomplex y1[NX][FFTBLOCKPAD];
-        dcomplex y2[NX][FFTBLOCKPAD];
-        int i, j, k, ii;
-
-		for(j = r.begin(); j != r.end(); j++) {
+	npb_cilk::for_blocks(0, d2, [&](long jb, long je){
+		fft_scratch sc;
+		dcomplex (*y1)[FFTBLOCKPAD] = sc.y1;
+		dcomplex (*y2)[FFTBLOCKPAD] = sc.y2;
+		int i, j, k, ii;
+		for(j=jb; j<je; j++){
 			for(ii=0; ii<=d1-FFTBLOCK; ii+=FFTBLOCK){
 				for(k=0; k<d3; k++){
 					for(i=0; i<FFTBLOCK; i++){
@@ -543,27 +545,17 @@ static void checksum(int i,
 		int d2,
 		int d3){
 	dcomplex (*u1)[NY][NX] = (dcomplex(*)[NY][NX])pointer_u1;
-	int j,q,r,s;
-	dcomplex chk = dcomplex_create(0.0, 0.0);
-	
-	tbb::parallel_for(tbb::blocked_range<size_t>(1, 1024+1), [&](const tbb::blocked_range<size_t>& r_tbb){
-    	int j, q, r, s;
-
-		dcomplex chk_worker = dcomplex_create(0.0, 0.0);
-
-		for(j = r_tbb.begin(); j != r_tbb.end(); j++) {
+	/* fixed-block reduction (DC-6): same result at any worker count */
+	dcomplex chk = npb_cilk::reduce<dcomplex, cplx_add>(1, 1024+1,
+			[&](long jb, long je, dcomplex& acc){
+		int j,q,r,s;
+		for(j=jb; j<je; j++){
 			q = j % NX;
 			r = (3*j) % NY;
 			s = (5*j) % NZ;
-			chk_worker = dcomplex_add(chk_worker, u1[s][r][q]);
+			acc = dcomplex_add(acc, u1[s][r][q]);
 		}
-
-		critical_section.lock();
-			chk = dcomplex_add(chk, chk_worker);
-		critical_section.unlock();
-
 	});
-
 	chk = dcomplex_div2(chk, (double)(NTOTAL));
 	printf(" T =%5d     Checksum =%22.12e%22.12e\n", i, chk.real, chk.imag);
 	sums[i] = chk;
@@ -579,7 +571,6 @@ static void compute_indexmap(void* pointer_twiddle,
 		int d3){
 	double (*twiddle)[NY][NX] = (double(*)[NY][NX])pointer_twiddle;
 
-	int i, j, k, kk, kk2, jj, kj2, ii;
 	double ap;
 
 	/*
@@ -593,22 +584,19 @@ static void compute_indexmap(void* pointer_twiddle,
 	 * ---------------------------------------------------------------------
 	 */
 	ap = - 4.0 * ALPHA * PI * PI;
-
-	tbb::parallel_for(tbb::blocked_range<size_t>(0, d3), [&](const tbb::blocked_range<size_t>& r){    
-		int i, j, k, kk, kk2, jj, kj2, ii;
-		for(k = r.begin(); k != r.end(); k++) {
-			kk = ((k+NZ/2) % NZ) - NZ/2;
-			kk2 = kk*kk;
-			for(j=0; j<d2; j++){
-				jj = ((j+NY/2) % NY) - NY/2;
-				kj2 = jj*jj+kk2;
-				for(i=0; i<d1; i++){
-					ii = ((i+NX/2) % NX) - NX/2;
-					twiddle[k][j][i] = exp(ap*(double)(ii*ii+kj2));
-				}
+	cilk_for(int k=0; k<d3; k++){
+		int i, j, kk, kk2, jj, kj2, ii;
+		kk = ((k+NZ/2) % NZ) - NZ/2;
+		kk2 = kk*kk;
+		for(j=0; j<d2; j++){
+			jj = ((j+NY/2) % NY) - NY/2;
+			kj2 = jj*jj+kk2;
+			for(i=0; i<d1; i++){
+				ii = ((i+NX/2) % NX) - NX/2;
+				twiddle[k][j][i] = exp(ap*(double)(ii*ii+kj2));
 			}
 		}
-	});
+	}
 }
 
 /*
@@ -623,8 +611,7 @@ static void compute_initial_conditions(void* pointer_u0,
 		int d3){
 	dcomplex (*u0)[NY][NX] = (dcomplex(*)[NY][NX])pointer_u0;
 
-	int k, j;
-	double x0, start, an, starts[NZ];
+	double start, an, starts[NZ];
 	start = SEED;
 
 	/*
@@ -647,16 +634,15 @@ static void compute_initial_conditions(void* pointer_u0,
 	 * go through by z planes filling in one square at a time.
 	 * ---------------------------------------------------------------------
 	 */
-	tbb::parallel_for(tbb::blocked_range<size_t>(0, dims[2]), [&](const tbb::blocked_range<size_t>& r){
-		int k, j;
-		double x0;
-        for (k = r.begin(); k != r.end(); k++) {
-			x0 = starts[k];
-			for(j=0; j<dims[1]; j++){			
-				vranlc(2*NX, &x0, A, (double*)&u0[k][j][0]);
-			}
+	/* bounds copied to locals: with a global in the bound, the compiler
+	   spawns one task per iteration instead of splitting the loop */
+	const int nz_planes = dims[2], ny_rows = dims[1];
+	cilk_for(int k=0; k<nz_planes; k++){
+		double x0 = starts[k];
+		for(int j=0; j<ny_rows; j++){			
+			vranlc(2*NX, &x0, A, (double*)&u0[k][j][0]);
 		}
-	});
+	}
 }
 
 /*
@@ -674,54 +660,37 @@ static void evolve(void* pointer_u0,
 	dcomplex (*u1)[NY][NX] = (dcomplex(*)[NY][NX])pointer_u1;
 	double (*twiddle)[NY][NX] = (double(*)[NY][NX])pointer_twiddle;
 
-	
-	tbb::parallel_for(tbb::blocked_range<size_t>(0, d3),[&](const tbb::blocked_range<size_t>& r){
-		int i, j, k;
-		for(k = r.begin(); k != r.end(); k++) {
-			for(j=0; j<d2; j++){
-				for(i=0; i<d1; i++){
-					u0[k][j][i] = dcomplex_mul2(u0[k][j][i], twiddle[k][j][i]);
-					u1[k][j][i] = u0[k][j][i];
-				}
+	cilk_for(int k=0; k<d3; k++){
+		for(int j=0; j<d2; j++){
+			for(int i=0; i<d1; i++){
+				u0[k][j][i] = dcomplex_mul2(u0[k][j][i], twiddle[k][j][i]);
+				u1[k][j][i] = u0[k][j][i];
 			}
 		}
-	});
+	}
 }
 
 static void fft(int dir,
 		void* pointer_x1,
 		void* pointer_x2){
-	dcomplex y1[MAXDIM*FFTBLOCKPAD];
-	dcomplex y2[MAXDIM*FFTBLOCKPAD];
-
 	/*
 	 * ---------------------------------------------------------------------
 	 * note: args x1, x2 must be different arrays
-	 * note: args for cfftsx are (direction, layout, xin, xout, scratch)
+	 * note: args for cfftsx are (direction, layout, xin, xout); the
+	 * scratch arrays y1, y2 of NPB-SER are allocated inside cfftsx,
+	 * once per parallel block
 	 * xin/xout may be the same and it can be somewhat faster
 	 * if they are
 	 * ---------------------------------------------------------------------
 	 */
 	if(dir==1){
-		cffts1(1, dims[0], dims[1], dims[2], pointer_x1, pointer_x1,
-				(dcomplex(*)[FFTBLOCKPAD])(void*)y1,
-				(dcomplex(*)[FFTBLOCKPAD])(void*)y2);
-		cffts2(1, dims[0], dims[1], dims[2], pointer_x1, pointer_x1,
-				(dcomplex(*)[FFTBLOCKPAD])(void*)y1,
-				(dcomplex(*)[FFTBLOCKPAD])(void*)y2);
-		cffts3(1, dims[0], dims[1], dims[2], pointer_x1, pointer_x2,
-				(dcomplex(*)[FFTBLOCKPAD])(void*)y1,
-				(dcomplex(*)[FFTBLOCKPAD])(void*)y2);
+		cffts1(1, dims[0], dims[1], dims[2], pointer_x1, pointer_x1);
+		cffts2(1, dims[0], dims[1], dims[2], pointer_x1, pointer_x1);
+		cffts3(1, dims[0], dims[1], dims[2], pointer_x1, pointer_x2);
 	}else{
-		cffts3(-1, dims[0], dims[1], dims[2], pointer_x1, pointer_x1,
-				(dcomplex(*)[FFTBLOCKPAD])(void*)y1,
-				(dcomplex(*)[FFTBLOCKPAD])(void*)y2);
-		cffts2(-1, dims[0], dims[1], dims[2], pointer_x1, pointer_x1,
-				(dcomplex(*)[FFTBLOCKPAD])(void*)y1,
-				(dcomplex(*)[FFTBLOCKPAD])(void*)y2);
-		cffts1(-1, dims[0], dims[1], dims[2], pointer_x1, pointer_x2,
-				(dcomplex(*)[FFTBLOCKPAD])(void*)y1,
-				(dcomplex(*)[FFTBLOCKPAD])(void*)y2);
+		cffts3(-1, dims[0], dims[1], dims[2], pointer_x1, pointer_x1);
+		cffts2(-1, dims[0], dims[1], dims[2], pointer_x1, pointer_x1);
+		cffts1(-1, dims[0], dims[1], dims[2], pointer_x1, pointer_x2);
 	}
 }
 
@@ -840,19 +809,15 @@ static void init_ui(void* pointer_u0,
 	dcomplex (*u1)[NY][NX] = (dcomplex(*)[NY][NX])pointer_u1;
 	double (*twiddle)[NY][NX] = (double(*)[NY][NX])pointer_twiddle;
 
-	int i, j, k;
-	tbb::parallel_for(tbb::blocked_range<size_t>(0, d3),[&](const tbb::blocked_range<size_t>& r){
-		int i, j, k;
-		for(k = r.begin(); k != r.end(); k++) {
-			for(j=0; j<d2; j++){
-				for(i=0; i<d1; i++){
-					u0[k][j][i] = dcomplex_create(0.0, 0.0);
-					u1[k][j][i] = dcomplex_create(0.0, 0.0);
-					twiddle[k][j][i] = 0.0;
-				}
+	cilk_for(int k=0; k<d3; k++){
+		for(int j=0; j<d2; j++){
+			for(int i=0; i<d1; i++){
+				u0[k][j][i] = dcomplex_create(0.0, 0.0);
+				u1[k][j][i] = dcomplex_create(0.0, 0.0);
+				twiddle[k][j][i] = 0.0;
 			}
 		}
-	});
+	}
 }
 
 /*
@@ -928,7 +893,7 @@ static void setup(){
 
 	niter = NITER_DEFAULT;
 
-	printf("\n\n NAS Parallel Benchmarks 4.1 Parallel C++ version with Intel TBB - FT Benchmark\n\n");
+	printf("\n\n NAS Parallel Benchmarks 4.1 Parallel C++ version with OpenCilk - FT Benchmark\n\n");
 	printf(" Size                : %4dx%4dx%4d\n", NX, NY, NZ);
 	printf(" Iterations                  :%7d\n", niter);
 	printf("\n");
