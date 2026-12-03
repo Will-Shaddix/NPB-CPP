@@ -35,7 +35,6 @@ Authors of the Fortran code:
 	V. Venkatakrishnan
 	E. Barszcz
 	M. Yarrow
-	H. Jin
 
 ------------------------------------------------------------------------------
 
@@ -49,20 +48,38 @@ Authors of the C++ code:
 
 ------------------------------------------------------------------------------
 
-The Intel TBB version is a parallel implementation of the serial C++ version
-Intel TBB version: https://github.com/GMAP/NPB-CPP/tree/master/NPB-TBB
+The OpenCilk version is a parallel implementation of the serial C++ version
+OpenCilk version: https://github.com/GMAP/NPB-CPP/tree/master/NPB-CILK
 
-Authors of the Intel TBB code:
-	Júnior Löff <loffjh@gmail.com>
-	
+The OpenCilk code is derived from the Intel TBB version by Júnior Löff.
+The SSOR sweeps are a tiled wavefront instead of the TBB pipeline.
+Authors of the OpenCilk code:
+	William Shaddix
 */
 
-#include "tbb/parallel_for.h"
-#include "tbb/blocked_range.h"
-#include "tbb/task_scheduler_init.h"
-#include "tbb/mutex.h"
 #include "../common/npb-CPP.hpp"
+#include "../common/npb-cilk.hpp"
 #include "npbparams.hpp"
+
+/*
+ * ---------------------------------------------------------------------
+ * tile height of the SSOR wavefront (DC-11): number of j rows per tile.
+ * Each sweep is cut into tiles (one k plane x NPB_CILK_LU_H rows x all
+ * i). Tile (k, J) of the lower sweep needs tiles (k-1, J) and (k, J-1);
+ * the upper sweep is the mirror image. Tiles on one anti-diagonal
+ * k + J = const are independent, so the diagonals run one after another
+ * and the tiles of a diagonal run in a cilk_for. Inside a tile every
+ * point is computed in NPB-SER order, so the results are bit-identical
+ * to NPB-SER at any tile height and any number of workers.
+ * One row per tile gives the most tiles per diagonal; on the i7-7700
+ * (4 cores) it was the fastest of h = 1, 2, 4, 8, 16 at classes A and B,
+ * and the tile height did not change the 1-worker time.
+ * Override with -DNPB_CILK_LU_H=<n>.
+ * ---------------------------------------------------------------------
+ */
+#ifndef NPB_CILK_LU_H
+#define NPB_CILK_LU_H 1
+#endif
 
 /*
  * ---------------------------------------------------------------------
@@ -159,44 +176,6 @@ static int itmax, invert;
 static double maxtime;
 static boolean timeron;
 
-int num_workers;
-static boolean flag[ISIZ1/2*2+1][1024];
-
-pthread_mutex_t mutex;
-pthread_cond_t cond[1024];
-
-void WAIT_SIGNAL_BUTS(int k, int worker_id) {
-    pthread_mutex_lock(&mutex);
-	    if (worker_id != num_workers-1) while (flag[k][worker_id+1] == 0) pthread_cond_wait(&cond[worker_id], &mutex);
-	pthread_mutex_unlock(&mutex);
-}
-
-void GO_SIGNAL_BUTS(int k, int worker_id) {
-    pthread_mutex_lock(&mutex);
-	    if (worker_id != num_workers-1) flag[k][worker_id+1] = 0;
-		if (worker_id != 0) {
-			flag[k][worker_id] = 1;  
-	    	pthread_cond_signal(&cond[worker_id-1]);
-	    }
-    pthread_mutex_unlock(&mutex);
-}
-
-void WAIT_SIGNAL_BLTS(int k, int worker_id) {
-    pthread_mutex_lock(&mutex);
-	    if (worker_id != 0)  while (flag[k][worker_id-1] == 0) pthread_cond_wait(&cond[worker_id], &mutex);
-	pthread_mutex_unlock(&mutex);
-}
-
-void GO_SIGNAL_BLTS(int k, int worker_id) {
-    pthread_mutex_lock(&mutex); 
-		if (worker_id != num_workers-1){
-			flag[k][worker_id] = 1; 
-		    pthread_cond_signal(&cond[worker_id+1]);
-		}
-		if (worker_id != 0) flag[k][worker_id-1] = 0;
-    pthread_mutex_unlock(&mutex);
-}
-
 /* function prototypes */
 void blts(int nx,
 		int ny,
@@ -213,8 +192,7 @@ void blts(int nx,
 		int jst,
 		int jend,
 		int nx0,
-		int ny0,
-		int worker_id);
+		int ny0);
 void buts(int nx,
 		int ny,
 		int nz,
@@ -231,8 +209,7 @@ void buts(int nx,
 		int jst,
 		int jend,
 		int nx0,
-		int ny0,
-		int worker_id);
+		int ny0);
 void domain();
 void erhs();
 void error();
@@ -240,8 +217,8 @@ void exact(int i,
 		int j,
 		int k,
 		double u000ijk[]);
-void jacld(int k, int worker_id);
-void jacu(int k, int worker_id);
+void jacld(int k, int j0, int j1);
+void jacu(int k, int j0, int j1);
 void l2norm(int nx0,
 		int ny0,
 		int nz0,
@@ -258,6 +235,8 @@ void setbv();
 void setcoeff();
 void setiv();
 void ssor(int niter);
+static void ssor_lower();
+static void ssor_upper(double* tv);
 void verify(double xcr[],
 		double xce[],
 		double xci,
@@ -275,15 +254,6 @@ int main(int argc, char* argv[]){
 	double t, tmax, trecs[T_LAST+1];
 	int i;
 	char* t_names[T_LAST+1];
-
-	if(const char * nw = std::getenv("TBB_NUM_THREADS")) {
-        num_workers = atoi(nw);
-    } else {
-        num_workers = 1;
-    }
-    
-    tbb::task_scheduler_init init(num_workers);
-
 	/*
 	 * ---------------------------------------------------------------------
 	 * setup info for timers
@@ -387,7 +357,6 @@ int main(int argc, char* argv[]){
 			+27770.9*(double)(nx0+ny0+nz0)/3.0
 			-144010.0)
 		/(maxtime*1000000.0);
-	setenv("TBB_NUM_THREADS","1",0);
 	c_print_results((char*)"LU",
 			class_npb,
 			nx0,
@@ -402,7 +371,7 @@ int main(int argc, char* argv[]){
 			(char*)COMPILETIME,
 			(char*)COMPILERVERSION,
 			(char*)LIBVERSION,
-			std::getenv("TBB_NUM_THREADS"),
+			npb_cilk::nworkers_string(),
 			(char*)CS1,
 			(char*)CS2,
 			(char*)CS3,
@@ -459,8 +428,7 @@ void blts(int nx,
 		int jst,
 		int jend,
 		int nx0,
-		int ny0,
-		int worker_id){
+		int ny0){
 	/*
 	 * ---------------------------------------------------------------------
 	 * local variables
@@ -469,17 +437,7 @@ void blts(int nx,
 	int i, j, m;
 	double tmp, tmp1;
 	double tmat[5][5], tv[5];
-	int chunk = (jend-jst)/num_workers;
-	int residual = (jend-jst)%num_workers;
-
-	int jst_worker = worker_id*chunk + ((residual>1 && (worker_id<residual)) ? worker_id : residual) + jst;
-	int jend_worker = worker_id*chunk + chunk + ((residual>1 && (worker_id<residual)) ? worker_id+1 : residual) + jst;
-	
-
-	if(worker_id==0) jst_worker = jst;
-	if(worker_id==num_workers-1) jend_worker = jend;
-
-	for(j=jst_worker; j<jend_worker; j++){
+	for(j=jst; j<jend; j++){
 		for(i=ist; i<iend; i++){
 			for(m=0; m<5; m++){
 				v[k][j][i][m]= v[k][j][i][m]
@@ -491,10 +449,7 @@ void blts(int nx,
 			}
 		}
 	}
-
-	WAIT_SIGNAL_BLTS(k,worker_id);
-	
-	for(j=jst_worker; j<jend_worker; j++){
+	for(j=jst; j<jend; j++){
 		for(i=ist; i<iend; i++){
 			for(m=0; m<5; m++){
 				tv[m]=v[k][j][i][m]
@@ -613,8 +568,6 @@ void blts(int nx,
 			v[k][j][i][0]=tv[0]/tmat[0][0];
 		}
 	}
-
-	GO_SIGNAL_BLTS(k,worker_id);
 }
 
 /*
@@ -642,8 +595,7 @@ void buts(int nx,
 		int jst,
 		int jend,
 		int nx0,
-		int ny0,
-		int worker_id){
+		int ny0){
 	/*
 	 * ---------------------------------------------------------------------
 	 * local variables
@@ -653,18 +605,7 @@ void buts(int nx,
 	int i, j, m;
 	double tmp, tmp1;
 	double tmat[5][5];
-	worker_id = num_workers-1-worker_id;
-	int chunk = (jend-jst)/num_workers;
-	int residual = (jend-jst)%num_workers;
-
-	int jst_worker = worker_id*chunk + ((residual>1 && (worker_id<residual)) ? worker_id : residual) + jst-1;
-	int jend_worker = worker_id*chunk + chunk + ((residual>1 && (worker_id<residual)) ? worker_id+1 : residual) + jst-1;
-
-
-	if(worker_id==0) jst_worker = jst-1;
-	if(worker_id==num_workers-1) jend_worker = jend-1;
-
-	for(j=jend_worker; j>jst_worker; j--){
+	for(j=jend-1; j>=jst; j--){
 		for(i=iend-1; i>=ist; i--){
 			for(m=0; m<5; m++){
 				tv[j][i][m]= 
@@ -676,10 +617,7 @@ void buts(int nx,
 			}
 		}
 	}
-
-	WAIT_SIGNAL_BUTS(k,worker_id);
-
-	for(j=jend_worker; j>jst_worker; j--){
+	for(j=jend-1; j>=jst; j--){
 		for(i=iend-1; i>=ist; i--){
 			for(m=0; m<5; m++){
 				tv[j][i][m]=tv[j][i][m]
@@ -800,8 +738,6 @@ void buts(int nx,
 			v[k][j][i][4]=v[k][j][i][4]-tv[j][i][4];
 		}
 	}
-
-	GO_SIGNAL_BUTS(k,worker_id);
 }
 
 void domain(){
@@ -872,7 +808,19 @@ void erhs(){
 	double u21im1, u31im1, u41im1, u51im1;
 	double u21jm1, u31jm1, u41jm1, u51jm1;
 	double u21km1, u31km1, u41km1, u51km1;
-	for(k=0; k<nz; k++){
+	const int lnz=nz, ljst=jst, ljend=jend;
+	cilk_for(int k=0; k<lnz; k++){
+		int i, j, m;
+		double xi, eta, zeta;
+		double q;
+		double u21, u31, u41;
+		double tmp;
+		double u21i, u31i, u41i, u51i;
+		double u21j, u31j, u41j, u51j;
+		double u21k, u31k, u41k, u51k;
+		double u21im1, u31im1, u41im1, u51im1;
+		double u21jm1, u31jm1, u41jm1, u51jm1;
+		double u21km1, u31km1, u41km1, u51km1;
 		for(j=0; j<ny; j++){
 			for(i=0; i<nx; i++){
 				for(m=0; m<5; m++){
@@ -881,398 +829,410 @@ void erhs(){
 			}
 		}
 	}
-	tbb::parallel_for(tbb::blocked_range<size_t>(0,nz),[&](const tbb::blocked_range<size_t>& r){
+	cilk_for(int k=0; k<lnz; k++){
 		int i, j, m;
 		double xi, eta, zeta;
-		for(k=r.begin(); k != r.end(); k++){
-			zeta=((double)k)/(nz-1);
-			for(j=0; j<ny; j++){
-				eta=((double)j)/(ny0-1 );
-				for(i=0; i<nx; i++){
-					xi=((double)i)/(nx0-1);
-					for(m=0; m<5; m++){
-						rsd[k][j][i][m]=ce[0][m]+
-							(ce[1][m]+
-							 (ce[4][m]+
-							  (ce[7][m]+
-							   ce[10][m]*xi)*xi)*xi)*xi+
-							(ce[2][m]+
-							 (ce[5][m]+
-							  (ce[8][m]+
-							   ce[11][m]*eta)*eta)*eta)*eta+
-							(ce[3][m]+
-							 (ce[6][m]+
-							  (ce[9][m]+
-							   ce[12][m]*zeta)*zeta)*zeta)*zeta;
-					}
+		double q;
+		double u21, u31, u41;
+		double tmp;
+		double u21i, u31i, u41i, u51i;
+		double u21j, u31j, u41j, u51j;
+		double u21k, u31k, u41k, u51k;
+		double u21im1, u31im1, u41im1, u51im1;
+		double u21jm1, u31jm1, u41jm1, u51jm1;
+		double u21km1, u31km1, u41km1, u51km1;
+		zeta=((double)k)/(nz-1);
+		for(j=0; j<ny; j++){
+			eta=((double)j)/(ny0-1 );
+			for(i=0; i<nx; i++){
+				xi=((double)i)/(nx0-1);
+				for(m=0; m<5; m++){
+					rsd[k][j][i][m]=ce[0][m]+
+						(ce[1][m]+
+						 (ce[4][m]+
+						  (ce[7][m]+
+						   ce[10][m]*xi)*xi)*xi)*xi+
+						(ce[2][m]+
+						 (ce[5][m]+
+						  (ce[8][m]+
+						   ce[11][m]*eta)*eta)*eta)*eta+
+						(ce[3][m]+
+						 (ce[6][m]+
+						  (ce[9][m]+
+						   ce[12][m]*zeta)*zeta)*zeta)*zeta;
 				}
 			}
 		}
-	});
-
+	}
 	/*
 	 * ---------------------------------------------------------------------
 	 * xi-direction flux differences
 	 * ---------------------------------------------------------------------
 	 */
-	tbb::parallel_for(tbb::blocked_range<size_t>(1,nz-1),[&](const tbb::blocked_range<size_t>& r){
+	cilk_for(int k=1; k<lnz-1; k++){
 		int i, j, m;
+		double xi, eta, zeta;
 		double q;
 		double u21, u31, u41;
 		double tmp;
 		double u21i, u31i, u41i, u51i;
+		double u21j, u31j, u41j, u51j;
+		double u21k, u31k, u41k, u51k;
 		double u21im1, u31im1, u41im1, u51im1;
+		double u21jm1, u31jm1, u41jm1, u51jm1;
+		double u21km1, u31km1, u41km1, u51km1;
 		double flux[ISIZ1][5];
-
-		for(k=r.begin(); k != r.end(); k++){
-			for(j=jst; j<jend; j++){
-				for(i=0; i<nx; i++){
-					flux[i][0]=rsd[k][j][i][1];
-					u21=rsd[k][j][i][1]/rsd[k][j][i][0];
-					q=0.50*(rsd[k][j][i][1]*rsd[k][j][i][1]
-							+rsd[k][j][i][2]*rsd[k][j][i][2]
-							+rsd[k][j][i][3]*rsd[k][j][i][3])
-						/rsd[k][j][i][0];
-					flux[i][1]=rsd[k][j][i][1]*u21+C2*(rsd[k][j][i][4]-q);
-					flux[i][2]=rsd[k][j][i][2]*u21;
-					flux[i][3]=rsd[k][j][i][3]*u21;
-					flux[i][4]=(C1*rsd[k][j][i][4]-C2*q)*u21;
-				}
-				for(i=ist; i<iend; i++){
-					for(m=0; m<5; m++){
-						frct[k][j][i][m]=frct[k][j][i][m]
-							-tx2*(flux[i+1][m]-flux[i-1][m]);
-					}
-				}
-				for(i=ist; i<nx; i++){
-					tmp=1.0/rsd[k][j][i][0];
-					u21i=tmp*rsd[k][j][i][1];
-					u31i=tmp*rsd[k][j][i][2];
-					u41i=tmp*rsd[k][j][i][3];
-					u51i=tmp*rsd[k][j][i][4];
-					tmp=1.0/rsd[k][j][i-1][0];
-					u21im1=tmp*rsd[k][j][i-1][1];
-					u31im1=tmp*rsd[k][j][i-1][2];
-					u41im1=tmp*rsd[k][j][i-1][3];
-					u51im1=tmp*rsd[k][j][i-1][4];
-					flux[i][1]=(4.0/3.0)*tx3*(u21i-u21im1);
-					flux[i][2]=tx3*(u31i-u31im1);
-					flux[i][3]=tx3*(u41i-u41im1);
-					flux[i][4]=0.50*(1.0-C1*C5)
-						*tx3*((u21i*u21i+u31i*u31i+u41i*u41i)
-								-(u21im1*u21im1+u31im1*u31im1+u41im1*u41im1))
-						+(1.0/6.0)
-						*tx3*(u21i*u21i-u21im1*u21im1)
-						+C1*C5*tx3*(u51i-u51im1);
-				}
-				for(i=ist; i<iend; i++){
-					frct[k][j][i][0]=frct[k][j][i][0]
-						+dx1*tx1*(rsd[k][j][i-1][0]
-								-2.0*rsd[k][j][i][0]
-								+rsd[k][j][i+1][0]);
-					frct[k][j][i][1]=frct[k][j][i][1]
-						+tx3*C3*C4*(flux[i+1][1]-flux[i][1])
-						+dx2*tx1*(rsd[k][j][i-1][1]
-								-2.0*rsd[k][j][i][1]
-								+rsd[k][j][i+1][1]);
-					frct[k][j][i][2]=frct[k][j][i][2]
-						+tx3*C3*C4*(flux[i+1][2]-flux[i][2])
-						+dx3*tx1*(rsd[k][j][i-1][2]
-								-2.0*rsd[k][j][i][2]
-								+rsd[k][j][i+1][2]);
-					frct[k][j][i][3]=frct[k][j][i][3]
-						+tx3*C3*C4*(flux[i+1][3]-flux[i][3])
-						+dx4*tx1*(rsd[k][j][i-1][3]
-								-2.0*rsd[k][j][i][3]
-								+rsd[k][j][i+1][3]);
-					frct[k][j][i][4]=frct[k][j][i][4]
-						+tx3*C3*C4*(flux[i+1][4]-flux[i][4])
-						+dx5*tx1*(rsd[k][j][i-1][4]
-								-2.0*rsd[k][j][i][4]
-								+rsd[k][j][i+1][4]);
-				}
-				/*
-				 * ---------------------------------------------------------------------
-				 * fourth-order dissipation
-				 * ---------------------------------------------------------------------
-				 */
+		for(j=jst; j<jend; j++){
+			for(i=0; i<nx; i++){
+				flux[i][0]=rsd[k][j][i][1];
+				u21=rsd[k][j][i][1]/rsd[k][j][i][0];
+				q=0.50*(rsd[k][j][i][1]*rsd[k][j][i][1]
+						+rsd[k][j][i][2]*rsd[k][j][i][2]
+						+rsd[k][j][i][3]*rsd[k][j][i][3])
+					/rsd[k][j][i][0];
+				flux[i][1]=rsd[k][j][i][1]*u21+C2*(rsd[k][j][i][4]-q);
+				flux[i][2]=rsd[k][j][i][2]*u21;
+				flux[i][3]=rsd[k][j][i][3]*u21;
+				flux[i][4]=(C1*rsd[k][j][i][4]-C2*q)*u21;
+			}
+			for(i=ist; i<iend; i++){
 				for(m=0; m<5; m++){
-					frct[k][j][1][m]=frct[k][j][1][m]
-						-dssp*(+5.0*rsd[k][j][1][m]
-								-4.0*rsd[k][j][2][m]
-								+rsd[k][j][3][m]);
-					frct[k][j][2][m]=frct[k][j][2][m]
-						-dssp*(-4.0*rsd[k][j][1][m]
-								+6.0*rsd[k][j][2][m]
-								-4.0*rsd[k][j][3][m]
-								+rsd[k][j][4][m]);
-				}
-				for(i=3; i<nx-3; i++){
-					for(m=0; m<5; m++){
-						frct[k][j][i][m]=frct[k][j][i][m]
-							-dssp*(rsd[k][j][i-2][m]
-									-4.0*rsd[k][j][i-1][m]
-									+6.0*rsd[k][j][i][m]
-									-4.0*rsd[k][j][i+1][m]
-									+rsd[k][j][i+2][m] );
-					}
-				}
-				for(m=0; m<5; m++){
-					frct[k][j][nx-3][m]=frct[k][j][nx-3][m]
-						-dssp*(rsd[k][j][nx-5][m]
-								-4.0*rsd[k][j][nx-4][m]
-								+6.0*rsd[k][j][nx-3][m]
-								-4.0*rsd[k][j][nx-2][m] );
-					frct[k][j][nx-2][m]=frct[k][j][nx-2][m]
-						-dssp*(rsd[k][j][nx-4][m]
-								-4.0*rsd[k][j][nx-3][m]
-								+5.0*rsd[k][j][nx-2][m] );
+					frct[k][j][i][m]=frct[k][j][i][m]
+						-tx2*(flux[i+1][m]-flux[i-1][m]);
 				}
 			}
+			for(i=ist; i<nx; i++){
+				tmp=1.0/rsd[k][j][i][0];
+				u21i=tmp*rsd[k][j][i][1];
+				u31i=tmp*rsd[k][j][i][2];
+				u41i=tmp*rsd[k][j][i][3];
+				u51i=tmp*rsd[k][j][i][4];
+				tmp=1.0/rsd[k][j][i-1][0];
+				u21im1=tmp*rsd[k][j][i-1][1];
+				u31im1=tmp*rsd[k][j][i-1][2];
+				u41im1=tmp*rsd[k][j][i-1][3];
+				u51im1=tmp*rsd[k][j][i-1][4];
+				flux[i][1]=(4.0/3.0)*tx3*(u21i-u21im1);
+				flux[i][2]=tx3*(u31i-u31im1);
+				flux[i][3]=tx3*(u41i-u41im1);
+				flux[i][4]=0.50*(1.0-C1*C5)
+					*tx3*((u21i*u21i+u31i*u31i+u41i*u41i)
+							-(u21im1*u21im1+u31im1*u31im1+u41im1*u41im1))
+					+(1.0/6.0)
+					*tx3*(u21i*u21i-u21im1*u21im1)
+					+C1*C5*tx3*(u51i-u51im1);
+			}
+			for(i=ist; i<iend; i++){
+				frct[k][j][i][0]=frct[k][j][i][0]
+					+dx1*tx1*(rsd[k][j][i-1][0]
+							-2.0*rsd[k][j][i][0]
+							+rsd[k][j][i+1][0]);
+				frct[k][j][i][1]=frct[k][j][i][1]
+					+tx3*C3*C4*(flux[i+1][1]-flux[i][1])
+					+dx2*tx1*(rsd[k][j][i-1][1]
+							-2.0*rsd[k][j][i][1]
+							+rsd[k][j][i+1][1]);
+				frct[k][j][i][2]=frct[k][j][i][2]
+					+tx3*C3*C4*(flux[i+1][2]-flux[i][2])
+					+dx3*tx1*(rsd[k][j][i-1][2]
+							-2.0*rsd[k][j][i][2]
+							+rsd[k][j][i+1][2]);
+				frct[k][j][i][3]=frct[k][j][i][3]
+					+tx3*C3*C4*(flux[i+1][3]-flux[i][3])
+					+dx4*tx1*(rsd[k][j][i-1][3]
+							-2.0*rsd[k][j][i][3]
+							+rsd[k][j][i+1][3]);
+				frct[k][j][i][4]=frct[k][j][i][4]
+					+tx3*C3*C4*(flux[i+1][4]-flux[i][4])
+					+dx5*tx1*(rsd[k][j][i-1][4]
+							-2.0*rsd[k][j][i][4]
+							+rsd[k][j][i+1][4]);
+			}
+			/*
+			 * ---------------------------------------------------------------------
+			 * fourth-order dissipation
+			 * ---------------------------------------------------------------------
+			 */
+			for(m=0; m<5; m++){
+				frct[k][j][1][m]=frct[k][j][1][m]
+					-dssp*(+5.0*rsd[k][j][1][m]
+							-4.0*rsd[k][j][2][m]
+							+rsd[k][j][3][m]);
+				frct[k][j][2][m]=frct[k][j][2][m]
+					-dssp*(-4.0*rsd[k][j][1][m]
+							+6.0*rsd[k][j][2][m]
+							-4.0*rsd[k][j][3][m]
+							+rsd[k][j][4][m]);
+			}
+			for(i=3; i<nx-3; i++){
+				for(m=0; m<5; m++){
+					frct[k][j][i][m]=frct[k][j][i][m]
+						-dssp*(rsd[k][j][i-2][m]
+								-4.0*rsd[k][j][i-1][m]
+								+6.0*rsd[k][j][i][m]
+								-4.0*rsd[k][j][i+1][m]
+								+rsd[k][j][i+2][m] );
+				}
+			}
+			for(m=0; m<5; m++){
+				frct[k][j][nx-3][m]=frct[k][j][nx-3][m]
+					-dssp*(rsd[k][j][nx-5][m]
+							-4.0*rsd[k][j][nx-4][m]
+							+6.0*rsd[k][j][nx-3][m]
+							-4.0*rsd[k][j][nx-2][m] );
+				frct[k][j][nx-2][m]=frct[k][j][nx-2][m]
+					-dssp*(rsd[k][j][nx-4][m]
+							-4.0*rsd[k][j][nx-3][m]
+							+5.0*rsd[k][j][nx-2][m] );
+			}
 		}
-	});
+	}
 	/*
 	 * ---------------------------------------------------------------------
 	 * eta-direction flux differences
 	 * ---------------------------------------------------------------------
 	 */
-	tbb::parallel_for(tbb::blocked_range<size_t>(1,nz-1),[&](const tbb::blocked_range<size_t>& r){
+	cilk_for(int k=1; k<lnz-1; k++){
 		int i, j, m;
+		double xi, eta, zeta;
 		double q;
 		double u21, u31, u41;
 		double tmp;
+		double u21i, u31i, u41i, u51i;
 		double u21j, u31j, u41j, u51j;
+		double u21k, u31k, u41k, u51k;
+		double u21im1, u31im1, u41im1, u51im1;
 		double u21jm1, u31jm1, u41jm1, u51jm1;
+		double u21km1, u31km1, u41km1, u51km1;
 		double flux[ISIZ1][5];
-
-		for(k=r.begin(); k != r.end(); k++){
-			for(i=ist; i<iend; i++){
-				for(j=0; j<ny; j++){
-					flux[j][0]=rsd[k][j][i][2];
-					u31=rsd[k][j][i][2]/rsd[k][j][i][0];
-					q=0.50*(rsd[k][j][i][1]*rsd[k][j][i][1]
-							+rsd[k][j][i][2]*rsd[k][j][i][2]
-							+rsd[k][j][i][3]*rsd[k][j][i][3])
-						/rsd[k][j][i][0];
-					flux[j][1]=rsd[k][j][i][1]*u31;
-					flux[j][2]=rsd[k][j][i][2]*u31+C2*(rsd[k][j][i][4]-q);
-					flux[j][3]=rsd[k][j][i][3]*u31;
-					flux[j][4]=(C1*rsd[k][j][i][4]-C2*q)*u31;
-				}
-				for(j=jst; j<jend;j++){
-					for(m=0; m<5; m++){
-						frct[k][j][i][m]=frct[k][j][i][m]
-							-ty2*(flux[j+1][m]-flux[j-1][m]);
-					}
-				}
-				for(j=jst; j<ny; j++){
-					tmp=1.0/rsd[k][j][i][0];
-					u21j=tmp*rsd[k][j][i][1];
-					u31j=tmp*rsd[k][j][i][2];
-					u41j=tmp*rsd[k][j][i][3];
-					u51j=tmp*rsd[k][j][i][4];
-					tmp=1.0/rsd[k][j-1][i][0];
-					u21jm1=tmp*rsd[k][j-1][i][1];
-					u31jm1=tmp*rsd[k][j-1][i][2];
-					u41jm1=tmp*rsd[k][j-1][i][3];
-					u51jm1=tmp*rsd[k][j-1][i][4];
-					flux[j][1]=ty3*(u21j-u21jm1);
-					flux[j][2]=(4.0/3.0)*ty3*(u31j-u31jm1);
-					flux[j][3]=ty3*(u41j-u41jm1);
-					flux[j][4]=0.50*(1.0-C1*C5)
-						*ty3*((u21j*u21j+u31j*u31j+u41j*u41j)
-								-(u21jm1*u21jm1+u31jm1*u31jm1+u41jm1*u41jm1))
-						+(1.0/6.0)
-						*ty3*(u31j*u31j-u31jm1*u31jm1)
-						+C1*C5*ty3*(u51j-u51jm1);
-				}
-				for(j=jst; j<jend; j++){
-					frct[k][j][i][0]=frct[k][j][i][0]
-						+dy1*ty1*(rsd[k][j-1][i][0]
-								-2.0*rsd[k][j][i][0]
-								+rsd[k][j+1][i][0]);
-					frct[k][j][i][1]=frct[k][j][i][1]
-						+ty3*C3*C4*(flux[j+1][1]-flux[j][1])
-						+dy2*ty1*(rsd[k][j-1][i][1]
-								-2.0*rsd[k][j][i][1]
-								+rsd[k][j+1][i][1]);
-					frct[k][j][i][2]=frct[k][j][i][2]
-						+ty3*C3*C4*(flux[j+1][2]-flux[j][2])
-						+dy3*ty1*(rsd[k][j-1][i][2]
-								-2.0*rsd[k][j][i][2]
-								+rsd[k][j+1][i][2]);
-					frct[k][j][i][3]=frct[k][j][i][3]
-						+ty3*C3*C4*(flux[j+1][3]-flux[j][3])
-						+dy4*ty1*(rsd[k][j-1][i][3]
-								-2.0*rsd[k][j][i][3]
-								+rsd[k][j+1][i][3]);
-					frct[k][j][i][4]=frct[k][j][i][4]
-						+ty3*C3*C4*(flux[j+1][4]-flux[j][4])
-						+dy5*ty1*(rsd[k][j-1][i][4]
-								-2.0*rsd[k][j][i][4]
-								+rsd[k][j+1][i][4] );
-				}
-				/*
-				 * ---------------------------------------------------------------------
-				 * fourth-order dissipation
-				 * ---------------------------------------------------------------------
-				 */
+		for(i=ist; i<iend; i++){
+			for(j=0; j<ny; j++){
+				flux[j][0]=rsd[k][j][i][2];
+				u31=rsd[k][j][i][2]/rsd[k][j][i][0];
+				q=0.50*(rsd[k][j][i][1]*rsd[k][j][i][1]
+						+rsd[k][j][i][2]*rsd[k][j][i][2]
+						+rsd[k][j][i][3]*rsd[k][j][i][3])
+					/rsd[k][j][i][0];
+				flux[j][1]=rsd[k][j][i][1]*u31;
+				flux[j][2]=rsd[k][j][i][2]*u31+C2*(rsd[k][j][i][4]-q);
+				flux[j][3]=rsd[k][j][i][3]*u31;
+				flux[j][4]=(C1*rsd[k][j][i][4]-C2*q)*u31;
+			}
+			for(j=jst; j<jend;j++){
 				for(m=0; m<5; m++){
-					frct[k][1][i][m]=frct[k][1][i][m]
-						-dssp*(+5.0*rsd[k][1][i][m]
-								-4.0*rsd[k][2][i][m]
-								+rsd[k][3][i][m]);
-					frct[k][2][i][m]=frct[k][2][i][m]
-						-dssp*(-4.0*rsd[k][1][i][m]
-								+6.0*rsd[k][2][i][m]
-								-4.0*rsd[k][3][i][m]
-								+rsd[k][4][i][m]);
-				}
-				for(j=3; j<ny-3; j++){
-					for(m=0; m<5; m++){
-						frct[k][j][i][m]=frct[k][j][i][m]
-							-dssp*(rsd[k][j-2][i][m]
-									-4.0*rsd[k][j-1][i][m]
-									+6.0*rsd[k][j][i][m]
-									-4.0*rsd[k][j+1][i][m]
-									+rsd[k][j+2][i][m]);
-					}
-				}
-				for(m=0; m<5; m++){
-					frct[k][ny-3][i][m]=frct[k][ny-3][i][m]
-						-dssp*(rsd[k][ny-5][i][m]
-								-4.0*rsd[k][ny-4][i][m]
-								+6.0*rsd[k][ny-3][i][m]
-								-4.0*rsd[k][ny-2][i][m]);
-					frct[k][ny-2][i][m]=frct[k][ny-2][i][m]
-						-dssp*(rsd[k][ny-4][i][m]
-								-4.0*rsd[k][ny-3][i][m]
-								+5.0*rsd[k][ny-2][i][m]);
+					frct[k][j][i][m]=frct[k][j][i][m]
+						-ty2*(flux[j+1][m]-flux[j-1][m]);
 				}
 			}
+			for(j=jst; j<ny; j++){
+				tmp=1.0/rsd[k][j][i][0];
+				u21j=tmp*rsd[k][j][i][1];
+				u31j=tmp*rsd[k][j][i][2];
+				u41j=tmp*rsd[k][j][i][3];
+				u51j=tmp*rsd[k][j][i][4];
+				tmp=1.0/rsd[k][j-1][i][0];
+				u21jm1=tmp*rsd[k][j-1][i][1];
+				u31jm1=tmp*rsd[k][j-1][i][2];
+				u41jm1=tmp*rsd[k][j-1][i][3];
+				u51jm1=tmp*rsd[k][j-1][i][4];
+				flux[j][1]=ty3*(u21j-u21jm1);
+				flux[j][2]=(4.0/3.0)*ty3*(u31j-u31jm1);
+				flux[j][3]=ty3*(u41j-u41jm1);
+				flux[j][4]=0.50*(1.0-C1*C5)
+					*ty3*((u21j*u21j+u31j*u31j+u41j*u41j)
+							-(u21jm1*u21jm1+u31jm1*u31jm1+u41jm1*u41jm1))
+					+(1.0/6.0)
+					*ty3*(u31j*u31j-u31jm1*u31jm1)
+					+C1*C5*ty3*(u51j-u51jm1);
+			}
+			for(j=jst; j<jend; j++){
+				frct[k][j][i][0]=frct[k][j][i][0]
+					+dy1*ty1*(rsd[k][j-1][i][0]
+							-2.0*rsd[k][j][i][0]
+							+rsd[k][j+1][i][0]);
+				frct[k][j][i][1]=frct[k][j][i][1]
+					+ty3*C3*C4*(flux[j+1][1]-flux[j][1])
+					+dy2*ty1*(rsd[k][j-1][i][1]
+							-2.0*rsd[k][j][i][1]
+							+rsd[k][j+1][i][1]);
+				frct[k][j][i][2]=frct[k][j][i][2]
+					+ty3*C3*C4*(flux[j+1][2]-flux[j][2])
+					+dy3*ty1*(rsd[k][j-1][i][2]
+							-2.0*rsd[k][j][i][2]
+							+rsd[k][j+1][i][2]);
+				frct[k][j][i][3]=frct[k][j][i][3]
+					+ty3*C3*C4*(flux[j+1][3]-flux[j][3])
+					+dy4*ty1*(rsd[k][j-1][i][3]
+							-2.0*rsd[k][j][i][3]
+							+rsd[k][j+1][i][3]);
+				frct[k][j][i][4]=frct[k][j][i][4]
+					+ty3*C3*C4*(flux[j+1][4]-flux[j][4])
+					+dy5*ty1*(rsd[k][j-1][i][4]
+							-2.0*rsd[k][j][i][4]
+							+rsd[k][j+1][i][4] );
+			}
+			/*
+			 * ---------------------------------------------------------------------
+			 * fourth-order dissipation
+			 * ---------------------------------------------------------------------
+			 */
+			for(m=0; m<5; m++){
+				frct[k][1][i][m]=frct[k][1][i][m]
+					-dssp*(+5.0*rsd[k][1][i][m]
+							-4.0*rsd[k][2][i][m]
+							+rsd[k][3][i][m]);
+				frct[k][2][i][m]=frct[k][2][i][m]
+					-dssp*(-4.0*rsd[k][1][i][m]
+							+6.0*rsd[k][2][i][m]
+							-4.0*rsd[k][3][i][m]
+							+rsd[k][4][i][m]);
+			}
+			for(j=3; j<ny-3; j++){
+				for(m=0; m<5; m++){
+					frct[k][j][i][m]=frct[k][j][i][m]
+						-dssp*(rsd[k][j-2][i][m]
+								-4.0*rsd[k][j-1][i][m]
+								+6.0*rsd[k][j][i][m]
+								-4.0*rsd[k][j+1][i][m]
+								+rsd[k][j+2][i][m]);
+				}
+			}
+			for(m=0; m<5; m++){
+				frct[k][ny-3][i][m]=frct[k][ny-3][i][m]
+					-dssp*(rsd[k][ny-5][i][m]
+							-4.0*rsd[k][ny-4][i][m]
+							+6.0*rsd[k][ny-3][i][m]
+							-4.0*rsd[k][ny-2][i][m]);
+				frct[k][ny-2][i][m]=frct[k][ny-2][i][m]
+					-dssp*(rsd[k][ny-4][i][m]
+							-4.0*rsd[k][ny-3][i][m]
+							+5.0*rsd[k][ny-2][i][m]);
+			}
 		}
-	});
+	}
 	/*
 	 * ---------------------------------------------------------------------
 	 * zeta-direction flux differences
 	 * ---------------------------------------------------------------------
 	 */
-	tbb::parallel_for(tbb::blocked_range<size_t>(jst,jend),[&](const tbb::blocked_range<size_t>& r){
+	cilk_for(int j=ljst; j<ljend; j++){
 		int i, k, m;
+		double xi, eta, zeta;
 		double q;
 		double u21, u31, u41;
 		double tmp;
+		double u21i, u31i, u41i, u51i;
+		double u21j, u31j, u41j, u51j;
 		double u21k, u31k, u41k, u51k;
+		double u21im1, u31im1, u41im1, u51im1;
+		double u21jm1, u31jm1, u41jm1, u51jm1;
 		double u21km1, u31km1, u41km1, u51km1;
 		double flux[ISIZ1][5];
-		
-		for(j=r.begin(); j!= r.end(); j++){
-			for(i=ist; i<iend; i++){
-				for(k=0; k<nz; k++){
-					flux[k][0]=rsd[k][j][i][3];
-					u41=rsd[k][j][i][3]/rsd[k][j][i][0];
-					q=0.50*(rsd[k][j][i][1]*rsd[k][j][i][1]
-							+rsd[k][j][i][2]*rsd[k][j][i][2]
-							+rsd[k][j][i][3]*rsd[k][j][i][3])
-						/rsd[k][j][i][0];
-					flux[k][1]=rsd[k][j][i][1]*u41;
-					flux[k][2]=rsd[k][j][i][2]*u41; 
-					flux[k][3]=rsd[k][j][i][3]*u41+C2*(rsd[k][j][i][4]-q);
-					flux[k][4]=(C1*rsd[k][j][i][4]-C2*q)*u41;
-				}
-				for(k=1; k<nz-1; k++){
-					for(m=0; m<5; m++){
-						frct[k][j][i][m]=frct[k][j][i][m]
-							-tz2*(flux[k+1][m]-flux[k-1][m]);
-					}
-				}
-				for(k=1; k<nz; k++){
-					tmp=1.0/rsd[k][j][i][0];
-					u21k=tmp*rsd[k][j][i][1];
-					u31k=tmp*rsd[k][j][i][2];
-					u41k=tmp*rsd[k][j][i][3];
-					u51k=tmp*rsd[k][j][i][4];
-					tmp=1.0/rsd[k-1][j][i][0];
-					u21km1=tmp*rsd[k-1][j][i][1];
-					u31km1=tmp*rsd[k-1][j][i][2];
-					u41km1=tmp*rsd[k-1][j][i][3];
-					u51km1=tmp*rsd[k-1][j][i][4];
-					flux[k][1]=tz3*(u21k-u21km1);
-					flux[k][2]=tz3*(u31k-u31km1);
-					flux[k][3]=(4.0/3.0)*tz3*(u41k-u41km1);
-					flux[k][4]=0.50*(1.0-C1*C5)
-						*tz3*((u21k*u21k+u31k*u31k+u41k*u41k)
-								-(u21km1*u21km1+u31km1*u31km1+u41km1*u41km1))
-						+(1.0/6.0)
-						*tz3*(u41k*u41k-u41km1*u41km1)
-						+C1*C5*tz3*(u51k-u51km1);
-				}
-				for(k=1; k<nz-1; k++){
-					frct[k][j][i][0]=frct[k][j][i][0]
-						+dz1*tz1*(rsd[k+1][j][i][0]
-								-2.0*rsd[k][j][i][0]
-								+rsd[k-1][j][i][0]);
-					frct[k][j][i][1]=frct[k][j][i][1]
-						+tz3*C3*C4*(flux[k+1][1]-flux[k][1])
-						+dz2*tz1*(rsd[k+1][j][i][1]
-								-2.0*rsd[k][j][i][1]
-								+rsd[k-1][j][i][1]);
-					frct[k][j][i][2]=frct[k][j][i][2]
-						+tz3*C3*C4*(flux[k+1][2]-flux[k][2])
-						+dz3*tz1*(rsd[k+1][j][i][2]
-								-2.0*rsd[k][j][i][2]
-								+rsd[k-1][j][i][2]);
-					frct[k][j][i][3]=frct[k][j][i][3]
-						+tz3*C3*C4*(flux[k+1][3]-flux[k][3])
-						+dz4*tz1*(rsd[k+1][j][i][3]
-								-2.0*rsd[k][j][i][3]
-								+rsd[k-1][j][i][3]);
-					frct[k][j][i][4]=frct[k][j][i][4]
-						+tz3*C3*C4*(flux[k+1][4]-flux[k][4])
-						+dz5*tz1*(rsd[k+1][j][i][4]
-								-2.0*rsd[k][j][i][4]
-								+rsd[k-1][j][i][4]);
-				}
-				/*
-				 * ---------------------------------------------------------------------
-				 * fourth-order dissipation
-				 * ---------------------------------------------------------------------
-				 */
+		for(i=ist; i<iend; i++){
+			for(k=0; k<nz; k++){
+				flux[k][0]=rsd[k][j][i][3];
+				u41=rsd[k][j][i][3]/rsd[k][j][i][0];
+				q=0.50*(rsd[k][j][i][1]*rsd[k][j][i][1]
+						+rsd[k][j][i][2]*rsd[k][j][i][2]
+						+rsd[k][j][i][3]*rsd[k][j][i][3])
+					/rsd[k][j][i][0];
+				flux[k][1]=rsd[k][j][i][1]*u41;
+				flux[k][2]=rsd[k][j][i][2]*u41; 
+				flux[k][3]=rsd[k][j][i][3]*u41+C2*(rsd[k][j][i][4]-q);
+				flux[k][4]=(C1*rsd[k][j][i][4]-C2*q)*u41;
+			}
+			for(k=1; k<nz-1; k++){
 				for(m=0; m<5; m++){
-					frct[1][j][i][m]=frct[1][j][i][m]
-						-dssp*(+5.0*rsd[1][j][i][m]
-								-4.0*rsd[2][j][i][m]
-								+rsd[3][j][i][m]);
-					frct[2][j][i][m]=frct[2][j][i][m]
-						-dssp*(-4.0*rsd[1][j][i][m]
-								+6.0*rsd[2][j][i][m]
-								-4.0*rsd[3][j][i][m]
-								+rsd[4][j][i][m]);
-				}
-				for(k=3; k<nz-3; k++){
-					for(m=0; m<5; m++){
-						frct[k][j][i][m]=frct[k][j][i][m]
-							-dssp*(rsd[k-2][j][i][m]
-									-4.0*rsd[k-1][j][i][m]
-									+6.0*rsd[k][j][i][m]
-									-4.0*rsd[k+1][j][i][m]
-									+rsd[k+2][j][i][m]);
-					}
-				}
-				for(m=0; m<5; m++){
-					frct[nz-3][j][i][m]=frct[nz-3][j][i][m]
-						-dssp*(rsd[nz-5][j][i][m]
-								-4.0*rsd[nz-4][j][i][m]
-								+6.0*rsd[nz-3][j][i][m]
-								-4.0*rsd[nz-2][j][i][m]);
-					frct[nz-2][j][i][m]=frct[nz-2][j][i][m]
-						-dssp*(rsd[nz-4][j][i][m]
-								-4.0*rsd[nz-3][j][i][m]
-								+5.0*rsd[nz-2][j][i][m]);
+					frct[k][j][i][m]=frct[k][j][i][m]
+						-tz2*(flux[k+1][m]-flux[k-1][m]);
 				}
 			}
+			for(k=1; k<nz; k++){
+				tmp=1.0/rsd[k][j][i][0];
+				u21k=tmp*rsd[k][j][i][1];
+				u31k=tmp*rsd[k][j][i][2];
+				u41k=tmp*rsd[k][j][i][3];
+				u51k=tmp*rsd[k][j][i][4];
+				tmp=1.0/rsd[k-1][j][i][0];
+				u21km1=tmp*rsd[k-1][j][i][1];
+				u31km1=tmp*rsd[k-1][j][i][2];
+				u41km1=tmp*rsd[k-1][j][i][3];
+				u51km1=tmp*rsd[k-1][j][i][4];
+				flux[k][1]=tz3*(u21k-u21km1);
+				flux[k][2]=tz3*(u31k-u31km1);
+				flux[k][3]=(4.0/3.0)*tz3*(u41k-u41km1);
+				flux[k][4]=0.50*(1.0-C1*C5)
+					*tz3*((u21k*u21k+u31k*u31k+u41k*u41k)
+							-(u21km1*u21km1+u31km1*u31km1+u41km1*u41km1))
+					+(1.0/6.0)
+					*tz3*(u41k*u41k-u41km1*u41km1)
+					+C1*C5*tz3*(u51k-u51km1);
+			}
+			for(k=1; k<nz-1; k++){
+				frct[k][j][i][0]=frct[k][j][i][0]
+					+dz1*tz1*(rsd[k+1][j][i][0]
+							-2.0*rsd[k][j][i][0]
+							+rsd[k-1][j][i][0]);
+				frct[k][j][i][1]=frct[k][j][i][1]
+					+tz3*C3*C4*(flux[k+1][1]-flux[k][1])
+					+dz2*tz1*(rsd[k+1][j][i][1]
+							-2.0*rsd[k][j][i][1]
+							+rsd[k-1][j][i][1]);
+				frct[k][j][i][2]=frct[k][j][i][2]
+					+tz3*C3*C4*(flux[k+1][2]-flux[k][2])
+					+dz3*tz1*(rsd[k+1][j][i][2]
+							-2.0*rsd[k][j][i][2]
+							+rsd[k-1][j][i][2]);
+				frct[k][j][i][3]=frct[k][j][i][3]
+					+tz3*C3*C4*(flux[k+1][3]-flux[k][3])
+					+dz4*tz1*(rsd[k+1][j][i][3]
+							-2.0*rsd[k][j][i][3]
+							+rsd[k-1][j][i][3]);
+				frct[k][j][i][4]=frct[k][j][i][4]
+					+tz3*C3*C4*(flux[k+1][4]-flux[k][4])
+					+dz5*tz1*(rsd[k+1][j][i][4]
+							-2.0*rsd[k][j][i][4]
+							+rsd[k-1][j][i][4]);
+			}
+			/*
+			 * ---------------------------------------------------------------------
+			 * fourth-order dissipation
+			 * ---------------------------------------------------------------------
+			 */
+			for(m=0; m<5; m++){
+				frct[1][j][i][m]=frct[1][j][i][m]
+					-dssp*(+5.0*rsd[1][j][i][m]
+							-4.0*rsd[2][j][i][m]
+							+rsd[3][j][i][m]);
+				frct[2][j][i][m]=frct[2][j][i][m]
+					-dssp*(-4.0*rsd[1][j][i][m]
+							+6.0*rsd[2][j][i][m]
+							-4.0*rsd[3][j][i][m]
+							+rsd[4][j][i][m]);
+			}
+			for(k=3; k<nz-3; k++){
+				for(m=0; m<5; m++){
+					frct[k][j][i][m]=frct[k][j][i][m]
+						-dssp*(rsd[k-2][j][i][m]
+								-4.0*rsd[k-1][j][i][m]
+								+6.0*rsd[k][j][i][m]
+								-4.0*rsd[k+1][j][i][m]
+								+rsd[k+2][j][i][m]);
+				}
+			}
+			for(m=0; m<5; m++){
+				frct[nz-3][j][i][m]=frct[nz-3][j][i][m]
+					-dssp*(rsd[nz-5][j][i][m]
+							-4.0*rsd[nz-4][j][i][m]
+							+6.0*rsd[nz-3][j][i][m]
+							-4.0*rsd[nz-2][j][i][m]);
+				frct[nz-2][j][i][m]=frct[nz-2][j][i][m]
+					-dssp*(rsd[nz-4][j][i][m]
+							-4.0*rsd[nz-3][j][i][m]
+							+5.0*rsd[nz-2][j][i][m]);
+			}
 		}
-	});
+	}
 }
 
 /*
@@ -1344,7 +1304,7 @@ void exact(int i, int j, int k, double u000ijk[]){
  * compute the lower triangular part of the jacobian matrix
  * ---------------------------------------------------------------------
  */
-void jacld(int k, int worker_id){
+void jacld(int k, int j0, int j1){
 	/*
 	 * ---------------------------------------------------------------------
 	 * local variables
@@ -1358,17 +1318,7 @@ void jacld(int k, int worker_id){
 	r43=(4.0/3.0);
 	c1345=C1*C3*C4*C5;
 	c34=C3*C4;
-	int chunk = (jend-jst)/num_workers;
-	int residual = (jend-jst)%num_workers;
-
-	int jst_worker = worker_id*chunk + ((residual>1 && (worker_id<residual)) ? worker_id : residual) + jst;
-	int jend_worker = worker_id*chunk + chunk + ((residual>1 && (worker_id<residual)) ? worker_id+1 : residual) + jst;
-	
-
-	if(worker_id==0) jst_worker = jst;
-	if(worker_id==num_workers-1) jend_worker = jend;
-
-	for(j=jst_worker; j<jend_worker; j++){
+	for(j=j0; j<j1; j++){
 		for(i=ist; i<iend; i++){
 			/*
 			 * ---------------------------------------------------------------------
@@ -1641,7 +1591,7 @@ void jacld(int k, int worker_id){
  * compute the upper triangular part of the jacobian matrix
  * ---------------------------------------------------------------------
  */
-void jacu(int k, int worker_id){
+void jacu(int k, int j0, int j1){
 	/*
 	 * ---------------------------------------------------------------------
 	 * local variables
@@ -1655,19 +1605,8 @@ void jacu(int k, int worker_id){
 	r43=(4.0/3.0);
 	c1345=C1*C3*C4*C5;
 	c34=C3*C4;
-	worker_id = num_workers-1-worker_id;
-	int chunk = (jend-jst)/num_workers;
-	int residual = (jend-jst)%num_workers;
-
-	int jst_worker = worker_id*chunk + ((residual>1 && (worker_id<residual)) ? worker_id : residual) + jst-1;
-	int jend_worker = worker_id*chunk + chunk + ((residual>1 && (worker_id<residual)) ? worker_id+1 : residual) + jst-1;
-
-
-	if(worker_id==0) jst_worker = jst-1;
-	if(worker_id==num_workers-1) jend_worker = jend-1;
-
-	for (j=jend_worker; j>jst_worker; j--) {
-		for (i=iend-1; i>=ist; i--) {
+	for(j=j0; j<j1; j++){
+		for(i=ist; i<iend; i++){
 			/*
 			 * ---------------------------------------------------------------------
 			 * form the block daigonal
@@ -1977,36 +1916,16 @@ void l2norm(int nx0,
 	 * ---------------------------------------------------------------------
 	 */
 	int i, j, k, m;
-
-	for(m=0;m<5;m++){
-		sum[m]=0.0;
-	}
-
-	tbb::parallel_for(tbb::blocked_range<size_t>(1,nz0-1),[&](const tbb::blocked_range<size_t>& r){
-		int j, i;
-		double sum0=0.0, sum1=0.0, sum2=0.0, sum3=0.0, sum4=0.0;
-
-		for(k=r.begin(); k != r.end(); k++){
-			for(j=jst; j<jend; j++){
-				for(i=ist; i<iend; i++){
-					sum0 = sum0 + v[i][j][k][0] * v[i][j][k][0];
-					sum1 = sum1 + v[i][j][k][1] * v[i][j][k][1];
-					sum2 = sum2 + v[i][j][k][2] * v[i][j][k][2];
-					sum3 = sum3 + v[i][j][k][3] * v[i][j][k][3];
-					sum4 = sum4 + v[i][j][k][4] * v[i][j][k][4];
+	for(m=0;m<5;m++){sum[m]=0.0;}
+	for(k=1; k<nz0-1; k++){
+		for(j=jst; j<jend; j++){
+			for(i=ist; i<iend; i++){
+				for(m=0; m<5; m++){
+					sum[m]=sum[m]+v[k][j][i][m]*v[k][j][i][m];
 				}
 			}
 		}
-		
-	    pthread_mutex_lock(&mutex);
-		    sum[0] += sum0;
-			sum[1] += sum1;
-			sum[2] += sum2;
-			sum[3] += sum3;
-			sum[4] += sum4;
-		pthread_mutex_unlock(&mutex);
-	});
-
+	}
 	for(m=0; m<5; m++){
 		sum[m]=sqrt(sum[m]/((nx0-2)*(ny0-2)*(nz0-2)));
 	}
@@ -2247,7 +2166,7 @@ void read_input(){
 				"     ISIZ1, ISIZ2 AND ISIZ3 RESPECTIVELY\n");
 		exit(EXIT_FAILURE);
 	}
-	printf("\n\n NAS Parallel Benchmarks 4.1 Parallel C++ version with Intel TBB - LU Benchmark\n\n");
+	printf("\n\n NAS Parallel Benchmarks 4.1 Parallel C++ version with OpenCilk - LU Benchmark\n\n");
 	printf(" Size: %4dx%4dx%4d\n",nx0,ny0,nz0);
 	printf(" Iterations: %4d\n",itmax);
 	printf("\n");
@@ -2274,146 +2193,153 @@ void rhs(){
 	double u21im1, u31im1, u41im1, u51im1;
 	double u21jm1, u31jm1, u41jm1, u51jm1;
 	double u21km1, u31km1, u41km1, u51km1;
+	const int lnz=nz, ljst=jst, ljend=jend;
 	if(timeron){timer_start(T_RHS);}
-	tbb::parallel_for(tbb::blocked_range<size_t>(0,nz),[&](const tbb::blocked_range<size_t>& r){
+	cilk_for(int k=0; k<lnz; k++){
 		int i, j, m;
-		double tmp;
-
-		for(k=r.begin(); k != r.end(); k++){
-			for(j=0; j<ny; j++){
-				for(i=0; i<nx; i++){
-					for(m=0; m<5; m++){
-						rsd[k][j][i][m]=-frct[k][j][i][m];
-					}
-					tmp=1.0/u[k][j][i][0];
-					rho_i[k][j][i]=tmp;
-					qs[k][j][i]=0.50*(u[k][j][i][1]*u[k][j][i][1]
-							+u[k][j][i][2]*u[k][j][i][2]
-							+u[k][j][i][3]*u[k][j][i][3])
-						*tmp;
+		double q;
+		double tmp, utmp[ISIZ3][6], rtmp[ISIZ3][5];
+		double u21, u31, u41;
+		double u21i, u31i, u41i, u51i;
+		double u21j, u31j, u41j, u51j;
+		double u21k, u31k, u41k, u51k;
+		double u21im1, u31im1, u41im1, u51im1;
+		double u21jm1, u31jm1, u41jm1, u51jm1;
+		double u21km1, u31km1, u41km1, u51km1;
+		for(j=0; j<ny; j++){
+			for(i=0; i<nx; i++){
+				for(m=0; m<5; m++){
+					rsd[k][j][i][m]=-frct[k][j][i][m];
 				}
+				tmp=1.0/u[k][j][i][0];
+				rho_i[k][j][i]=tmp;
+				qs[k][j][i]=0.50*(u[k][j][i][1]*u[k][j][i][1]
+						+u[k][j][i][2]*u[k][j][i][2]
+						+u[k][j][i][3]*u[k][j][i][3])
+					*tmp;
 			}
 		}
-	});
+	}
 	if(timeron){timer_start(T_RHSX);}
 	/*
 	 * ---------------------------------------------------------------------
 	 * xi-direction flux differences
 	 * ---------------------------------------------------------------------
 	 */
-	tbb::parallel_for(tbb::blocked_range<size_t>(1,nz-1),[&](const tbb::blocked_range<size_t>& r){
+	cilk_for(int k=1; k<lnz-1; k++){
 		int i, j, m;
 		double q;
-		double tmp;
-		double u21;
+		double tmp, utmp[ISIZ3][6], rtmp[ISIZ3][5];
+		double u21, u31, u41;
 		double u21i, u31i, u41i, u51i;
+		double u21j, u31j, u41j, u51j;
+		double u21k, u31k, u41k, u51k;
 		double u21im1, u31im1, u41im1, u51im1;
+		double u21jm1, u31jm1, u41jm1, u51jm1;
+		double u21km1, u31km1, u41km1, u51km1;
 		double flux[ISIZ1][5];
-
-		for(k=r.begin(); k != r.end(); k++){
-			for(j=jst; j<jend; j++){
-				for(i=0; i<nx; i++){
-					flux[i][0]=u[k][j][i][1];
-					u21=u[k][j][i][1]*rho_i[k][j][i];
-					q=qs[k][j][i];
-					flux[i][1]=u[k][j][i][1]*u21+C2*(u[k][j][i][4]-q);
-					flux[i][2]=u[k][j][i][2]*u21;
-					flux[i][3]=u[k][j][i][3]*u21;
-					flux[i][4]=(C1*u[k][j][i][4]-C2*q)*u21;
-				}
-				for(i=ist; i<iend; i++){
-					for(m=0; m<5; m++){
-						rsd[k][j][i][m]=rsd[k][j][i][m]
-							-tx2*(flux[i+1][m]-flux[i-1][m]);
-					}
-				}
-				for(i=ist; i<nx; i++){
-					tmp=rho_i[k][j][i];
-					u21i=tmp*u[k][j][i][1];
-					u31i=tmp*u[k][j][i][2];
-					u41i=tmp*u[k][j][i][3];
-					u51i=tmp*u[k][j][i][4];
-					tmp=rho_i[k][j][i-1];
-					u21im1=tmp*u[k][j][i-1][1];
-					u31im1=tmp*u[k][j][i-1][2];
-					u41im1=tmp*u[k][j][i-1][3];
-					u51im1=tmp*u[k][j][i-1][4];
-					flux[i][1]=(4.0/3.0)*tx3*(u21i-u21im1);
-					flux[i][2]=tx3*(u31i-u31im1);
-					flux[i][3]=tx3*(u41i-u41im1);
-					flux[i][4]=0.50*(1.0-C1*C5)
-						*tx3*((u21i*u21i+u31i*u31i+u41i*u41i)
-								-(u21im1*u21im1+u31im1*u31im1+u41im1*u41im1))
-						+(1.0/6.0)
-						*tx3*(u21i*u21i-u21im1*u21im1)
-						+C1*C5*tx3*(u51i-u51im1);
-				}
-				for(i=ist; i<iend; i++){
-					rsd[k][j][i][0]=rsd[k][j][i][0]
-						+dx1*tx1*(u[k][j][i-1][0]
-								-2.0* u[k][j][i][0]
-								+u[k][j][i+1][0]);
-					rsd[k][j][i][1]=rsd[k][j][i][1]
-						+tx3*C3*C4*(flux[i+1][1]-flux[i][1])
-						+dx2*tx1*(u[k][j][i-1][1]
-								-2.0*u[k][j][i][1]
-								+u[k][j][i+1][1]);
-					rsd[k][j][i][2]=rsd[k][j][i][2]
-						+tx3*C3*C4*(flux[i+1][2]-flux[i][2])
-						+dx3*tx1*(u[k][j][i-1][2]
-								-2.0*u[k][j][i][2]
-								+u[k][j][i+1][2]);
-					rsd[k][j][i][3]=rsd[k][j][i][3]
-						+tx3*C3*C4*(flux[i+1][3]-flux[i][3])
-						+dx4*tx1*(u[k][j][i-1][3]
-								-2.0*u[k][j][i][3]
-								+u[k][j][i+1][3]);
-					rsd[k][j][i][4]=rsd[k][j][i][4]
-						+tx3*C3*C4*(flux[i+1][4]-flux[i][4])
-						+dx5*tx1*(u[k][j][i-1][4]
-								-2.0*u[k][j][i][4]
-								+u[k][j][i+1][4]);
-				}
-				/*
-				 * ---------------------------------------------------------------------
-				 * fourth-order dissipation
-				 * ---------------------------------------------------------------------
-				 */
+		for(j=jst; j<jend; j++){
+			for(i=0; i<nx; i++){
+				flux[i][0]=u[k][j][i][1];
+				u21=u[k][j][i][1]*rho_i[k][j][i];
+				q=qs[k][j][i];
+				flux[i][1]=u[k][j][i][1]*u21+C2*(u[k][j][i][4]-q);
+				flux[i][2]=u[k][j][i][2]*u21;
+				flux[i][3]=u[k][j][i][3]*u21;
+				flux[i][4]=(C1*u[k][j][i][4]-C2*q)*u21;
+			}
+			for(i=ist; i<iend; i++){
 				for(m=0; m<5; m++){
-					rsd[k][j][1][m]=rsd[k][j][1][m]
-						-dssp*(+5.0*u[k][j][1][m]
-								-4.0*u[k][j][2][m]
-								+u[k][j][3][m]);
-					rsd[k][j][2][m]=rsd[k][j][2][m]
-						-dssp*(-4.0*u[k][j][1][m]
-								+6.0*u[k][j][2][m]
-								-4.0*u[k][j][3][m]
-								+u[k][j][4][m]);
-				}
-				for(i=3; i<nx-3; i++){
-					for(m=0; m<5; m++){
-						rsd[k][j][i][m]=rsd[k][j][i][m]
-							-dssp*(u[k][j][i-2][m]
-									-4.0*u[k][j][i-1][m]
-									+6.0*u[k][j][i][m]
-									-4.0*u[k][j][i+1][m]
-									+u[k][j][i+2][m]);
-					}
-				}
-				for(m=0; m<5; m++){
-					rsd[k][j][nx-3][m]=rsd[k][j][nx-3][m]
-						-dssp*(u[k][j][nx-5][m]
-								-4.0*u[k][j][nx-4][m]
-								+6.0*u[k][j][nx-3][m]
-								-4.0*u[k][j][nx-2][m]);
-					rsd[k][j][nx-2][m]=rsd[k][j][nx-2][m]
-						-dssp*(u[k][j][nx-4][m]
-								-4.0*u[k][j][nx-3][m]
-								+5.0*u[k][j][nx-2][m]);
+					rsd[k][j][i][m]=rsd[k][j][i][m]
+						-tx2*(flux[i+1][m]-flux[i-1][m]);
 				}
 			}
+			for(i=ist; i<nx; i++){
+				tmp=rho_i[k][j][i];
+				u21i=tmp*u[k][j][i][1];
+				u31i=tmp*u[k][j][i][2];
+				u41i=tmp*u[k][j][i][3];
+				u51i=tmp*u[k][j][i][4];
+				tmp=rho_i[k][j][i-1];
+				u21im1=tmp*u[k][j][i-1][1];
+				u31im1=tmp*u[k][j][i-1][2];
+				u41im1=tmp*u[k][j][i-1][3];
+				u51im1=tmp*u[k][j][i-1][4];
+				flux[i][1]=(4.0/3.0)*tx3*(u21i-u21im1);
+				flux[i][2]=tx3*(u31i-u31im1);
+				flux[i][3]=tx3*(u41i-u41im1);
+				flux[i][4]=0.50*(1.0-C1*C5)
+					*tx3*((u21i*u21i+u31i*u31i+u41i*u41i)
+							-(u21im1*u21im1+u31im1*u31im1+u41im1*u41im1))
+					+(1.0/6.0)
+					*tx3*(u21i*u21i-u21im1*u21im1)
+					+C1*C5*tx3*(u51i-u51im1);
+			}
+			for(i=ist; i<iend; i++){
+				rsd[k][j][i][0]=rsd[k][j][i][0]
+					+dx1*tx1*(u[k][j][i-1][0]
+							-2.0* u[k][j][i][0]
+							+u[k][j][i+1][0]);
+				rsd[k][j][i][1]=rsd[k][j][i][1]
+					+tx3*C3*C4*(flux[i+1][1]-flux[i][1])
+					+dx2*tx1*(u[k][j][i-1][1]
+							-2.0*u[k][j][i][1]
+							+u[k][j][i+1][1]);
+				rsd[k][j][i][2]=rsd[k][j][i][2]
+					+tx3*C3*C4*(flux[i+1][2]-flux[i][2])
+					+dx3*tx1*(u[k][j][i-1][2]
+							-2.0*u[k][j][i][2]
+							+u[k][j][i+1][2]);
+				rsd[k][j][i][3]=rsd[k][j][i][3]
+					+tx3*C3*C4*(flux[i+1][3]-flux[i][3])
+					+dx4*tx1*(u[k][j][i-1][3]
+							-2.0*u[k][j][i][3]
+							+u[k][j][i+1][3]);
+				rsd[k][j][i][4]=rsd[k][j][i][4]
+					+tx3*C3*C4*(flux[i+1][4]-flux[i][4])
+					+dx5*tx1*(u[k][j][i-1][4]
+							-2.0*u[k][j][i][4]
+							+u[k][j][i+1][4]);
+			}
+			/*
+			 * ---------------------------------------------------------------------
+			 * fourth-order dissipation
+			 * ---------------------------------------------------------------------
+			 */
+			for(m=0; m<5; m++){
+				rsd[k][j][1][m]=rsd[k][j][1][m]
+					-dssp*(+5.0*u[k][j][1][m]
+							-4.0*u[k][j][2][m]
+							+u[k][j][3][m]);
+				rsd[k][j][2][m]=rsd[k][j][2][m]
+					-dssp*(-4.0*u[k][j][1][m]
+							+6.0*u[k][j][2][m]
+							-4.0*u[k][j][3][m]
+							+u[k][j][4][m]);
+			}
+			for(i=3; i<nx-3; i++){
+				for(m=0; m<5; m++){
+					rsd[k][j][i][m]=rsd[k][j][i][m]
+						-dssp*(u[k][j][i-2][m]
+								-4.0*u[k][j][i-1][m]
+								+6.0*u[k][j][i][m]
+								-4.0*u[k][j][i+1][m]
+								+u[k][j][i+2][m]);
+				}
+			}
+			for(m=0; m<5; m++){
+				rsd[k][j][nx-3][m]=rsd[k][j][nx-3][m]
+					-dssp*(u[k][j][nx-5][m]
+							-4.0*u[k][j][nx-4][m]
+							+6.0*u[k][j][nx-3][m]
+							-4.0*u[k][j][nx-2][m]);
+				rsd[k][j][nx-2][m]=rsd[k][j][nx-2][m]
+					-dssp*(u[k][j][nx-4][m]
+							-4.0*u[k][j][nx-3][m]
+							+5.0*u[k][j][nx-2][m]);
+			}
 		}
-	});
+	}
 	if(timeron){timer_stop(T_RHSX);}
 	if(timeron){timer_start(T_RHSY);}
 	/*
@@ -2421,125 +2347,126 @@ void rhs(){
 	 * eta-direction flux differences
 	 * ---------------------------------------------------------------------
 	 */
-	tbb::parallel_for(tbb::blocked_range<size_t>(1,nz-1),[&](const tbb::blocked_range<size_t>& r){
+	cilk_for(int k=1; k<lnz-1; k++){
 		int i, j, m;
 		double q;
-		double tmp;
+		double tmp, utmp[ISIZ3][6], rtmp[ISIZ3][5];
 		double u21, u31, u41;
+		double u21i, u31i, u41i, u51i;
 		double u21j, u31j, u41j, u51j;
+		double u21k, u31k, u41k, u51k;
+		double u21im1, u31im1, u41im1, u51im1;
 		double u21jm1, u31jm1, u41jm1, u51jm1;
+		double u21km1, u31km1, u41km1, u51km1;
 		double flux[ISIZ1][5];
-
-		for(k=r.begin(); k != r.end(); k++){
-			for(i=ist; i<iend; i++){
-				for(j=0; j<ny; j++){
-					flux[j][0]=u[k][j][i][2];
-					u31=u[k][j][i][2]*rho_i[k][j][i];
-					q=qs[k][j][i];
-					flux[j][1]=u[k][j][i][1]*u31;
-					flux[j][2]=u[k][j][i][2]*u31+C2*(u[k][j][i][4]-q);
-					flux[j][3]=u[k][j][i][3]*u31;
-					flux[j][4]=(C1*u[k][j][i][4]-C2*q)*u31;
-				}
-				for(j=jst; j<jend; j++){
-					for(m=0; m<5; m++){
-						rsd[k][j][i][m]=rsd[k][j][i][m]
-							-ty2*(flux[j+1][m]-flux[j-1][m]);
-					}
-				}
-				for(j=jst; j<ny; j++){
-					tmp=rho_i[k][j][i];
-					u21j=tmp*u[k][j][i][1];
-					u31j=tmp*u[k][j][i][2];
-					u41j=tmp*u[k][j][i][3];
-					u51j=tmp*u[k][j][i][4];
-					tmp=rho_i[k][j-1][i];
-					u21jm1=tmp*u[k][j-1][i][1];
-					u31jm1=tmp*u[k][j-1][i][2];
-					u41jm1=tmp*u[k][j-1][i][3];
-					u51jm1=tmp*u[k][j-1][i][4];
-					flux[j][1]=ty3*(u21j-u21jm1);
-					flux[j][2]=(4.0/3.0)*ty3*(u31j-u31jm1);
-					flux[j][3]=ty3*(u41j-u41jm1);
-					flux[j][4]=0.50*(1.0-C1*C5)
-						*ty3*((u21j*u21j+u31j*u31j+u41j*u41j)
-								-(u21jm1*u21jm1+u31jm1*u31jm1+u41jm1*u41jm1))
-						+(1.0/6.0)
-						*ty3*(u31j*u31j-u31jm1*u31jm1)
-						+C1*C5*ty3*(u51j-u51jm1);
-				}
-				for(j=jst; j<jend; j++){
-					rsd[k][j][i][0]=rsd[k][j][i][0]
-						+dy1*ty1*(u[k][j-1][i][0]
-								-2.0*u[k][j][i][0]
-								+u[k][j+1][i][0]);
-					rsd[k][j][i][1]=rsd[k][j][i][1]
-						+ty3*C3*C4*(flux[j+1][1]-flux[j][1])
-						+dy2*ty1*(u[k][j-1][i][1]
-								-2.0*u[k][j][i][1]
-								+u[k][j+1][i][1]);
-					rsd[k][j][i][2]=rsd[k][j][i][2]
-						+ty3*C3*C4*(flux[j+1][2]-flux[j][2])
-						+dy3*ty1*(u[k][j-1][i][2]
-								-2.0*u[k][j][i][2]
-								+u[k][j+1][i][2]);
-					rsd[k][j][i][3]=rsd[k][j][i][3]
-						+ty3*C3*C4*(flux[j+1][3]-flux[j][3])
-						+dy4*ty1*(u[k][j-1][i][3]
-								-2.0*u[k][j][i][3]
-								+u[k][j+1][i][3]);
-					rsd[k][j][i][4]=rsd[k][j][i][4]
-						+ty3*C3*C4*(flux[j+1][4]-flux[j][4])
-						+dy5*ty1*(u[k][j-1][i][4]
-								-2.0*u[k][j][i][4]
-								+u[k][j+1][i][4]);
+		for(i=ist; i<iend; i++){
+			for(j=0; j<ny; j++){
+				flux[j][0]=u[k][j][i][2];
+				u31=u[k][j][i][2]*rho_i[k][j][i];
+				q=qs[k][j][i];
+				flux[j][1]=u[k][j][i][1]*u31;
+				flux[j][2]=u[k][j][i][2]*u31+C2*(u[k][j][i][4]-q);
+				flux[j][3]=u[k][j][i][3]*u31;
+				flux[j][4]=(C1*u[k][j][i][4]-C2*q)*u31;
+			}
+			for(j=jst; j<jend; j++){
+				for(m=0; m<5; m++){
+					rsd[k][j][i][m]=rsd[k][j][i][m]
+						-ty2*(flux[j+1][m]-flux[j-1][m]);
 				}
 			}
-			/*
-			 * ---------------------------------------------------------------------
-			 * fourth-order dissipation
-			 * ---------------------------------------------------------------------
-			 */
+			for(j=jst; j<ny; j++){
+				tmp=rho_i[k][j][i];
+				u21j=tmp*u[k][j][i][1];
+				u31j=tmp*u[k][j][i][2];
+				u41j=tmp*u[k][j][i][3];
+				u51j=tmp*u[k][j][i][4];
+				tmp=rho_i[k][j-1][i];
+				u21jm1=tmp*u[k][j-1][i][1];
+				u31jm1=tmp*u[k][j-1][i][2];
+				u41jm1=tmp*u[k][j-1][i][3];
+				u51jm1=tmp*u[k][j-1][i][4];
+				flux[j][1]=ty3*(u21j-u21jm1);
+				flux[j][2]=(4.0/3.0)*ty3*(u31j-u31jm1);
+				flux[j][3]=ty3*(u41j-u41jm1);
+				flux[j][4]=0.50*(1.0-C1*C5)
+					*ty3*((u21j*u21j+u31j*u31j+u41j*u41j)
+							-(u21jm1*u21jm1+u31jm1*u31jm1+u41jm1*u41jm1))
+					+(1.0/6.0)
+					*ty3*(u31j*u31j-u31jm1*u31jm1)
+					+C1*C5*ty3*(u51j-u51jm1);
+			}
+			for(j=jst; j<jend; j++){
+				rsd[k][j][i][0]=rsd[k][j][i][0]
+					+dy1*ty1*(u[k][j-1][i][0]
+							-2.0*u[k][j][i][0]
+							+u[k][j+1][i][0]);
+				rsd[k][j][i][1]=rsd[k][j][i][1]
+					+ty3*C3*C4*(flux[j+1][1]-flux[j][1])
+					+dy2*ty1*(u[k][j-1][i][1]
+							-2.0*u[k][j][i][1]
+							+u[k][j+1][i][1]);
+				rsd[k][j][i][2]=rsd[k][j][i][2]
+					+ty3*C3*C4*(flux[j+1][2]-flux[j][2])
+					+dy3*ty1*(u[k][j-1][i][2]
+							-2.0*u[k][j][i][2]
+							+u[k][j+1][i][2]);
+				rsd[k][j][i][3]=rsd[k][j][i][3]
+					+ty3*C3*C4*(flux[j+1][3]-flux[j][3])
+					+dy4*ty1*(u[k][j-1][i][3]
+							-2.0*u[k][j][i][3]
+							+u[k][j+1][i][3]);
+				rsd[k][j][i][4]=rsd[k][j][i][4]
+					+ty3*C3*C4*(flux[j+1][4]-flux[j][4])
+					+dy5*ty1*(u[k][j-1][i][4]
+							-2.0*u[k][j][i][4]
+							+u[k][j+1][i][4]);
+			}
+		}
+		/*
+		 * ---------------------------------------------------------------------
+		 * fourth-order dissipation
+		 * ---------------------------------------------------------------------
+		 */
+		for(i=ist; i<iend; i++){
+			for(m=0; m<5; m++){
+				rsd[k][1][i][m]=rsd[k][1][i][m]
+					-dssp*(+5.0*u[k][1][i][m]
+							-4.0*u[k][2][i][m]
+							+u[k][3][i][m]);
+				rsd[k][2][i][m]=rsd[k][2][i][m]
+					-dssp*(-4.0*u[k][1][i][m]
+							+6.0*u[k][2][i][m]
+							-4.0*u[k][3][i][m]
+							+u[k][4][i][m]);
+			}
+		}
+		for(j=3; j<ny-3; j++){
 			for(i=ist; i<iend; i++){
 				for(m=0; m<5; m++){
-					rsd[k][1][i][m]=rsd[k][1][i][m]
-						-dssp*(+5.0*u[k][1][i][m]
-								-4.0*u[k][2][i][m]
-								+u[k][3][i][m]);
-					rsd[k][2][i][m]=rsd[k][2][i][m]
-						-dssp*(-4.0*u[k][1][i][m]
-								+6.0*u[k][2][i][m]
-								-4.0*u[k][3][i][m]
-								+u[k][4][i][m]);
-				}
-			}
-			for(j=3; j<ny-3; j++){
-				for(i=ist; i<iend; i++){
-					for(m=0; m<5; m++){
-						rsd[k][j][i][m]=rsd[k][j][i][m]
-							-dssp*(u[k][j-2][i][m]
-									-4.0*u[k][j-1][i][m]
-									+6.0*u[k][j][i][m]
-									-4.0*u[k][j+1][i][m]
-									+u[k][j+2][i][m]);
-					}
-				}
-			}
-			for(i=ist; i<iend; i++){
-				for(m=0; m<5; m++){
-					rsd[k][ny-3][i][m]=rsd[k][ny-3][i][m]
-						-dssp*(u[k][ny-5][i][m]
-								-4.0*u[k][ny-4][i][m]
-								+6.0*u[k][ny-3][i][m]
-								-4.0*u[k][ny-2][i][m]);
-					rsd[k][ny-2][i][m]=rsd[k][ny-2][i][m]
-						-dssp*(u[k][ny-4][i][m]
-								-4.0*u[k][ny-3][i][m]
-								+5.0*u[k][ny-2][i][m]);
+					rsd[k][j][i][m]=rsd[k][j][i][m]
+						-dssp*(u[k][j-2][i][m]
+								-4.0*u[k][j-1][i][m]
+								+6.0*u[k][j][i][m]
+								-4.0*u[k][j+1][i][m]
+								+u[k][j+2][i][m]);
 				}
 			}
 		}
-	});
+		for(i=ist; i<iend; i++){
+			for(m=0; m<5; m++){
+				rsd[k][ny-3][i][m]=rsd[k][ny-3][i][m]
+					-dssp*(u[k][ny-5][i][m]
+							-4.0*u[k][ny-4][i][m]
+							+6.0*u[k][ny-3][i][m]
+							-4.0*u[k][ny-2][i][m]);
+				rsd[k][ny-2][i][m]=rsd[k][ny-2][i][m]
+					-dssp*(u[k][ny-4][i][m]
+							-4.0*u[k][ny-3][i][m]
+							+5.0*u[k][ny-2][i][m]);
+			}
+		}
+	}
 	if(timeron){timer_stop(T_RHSY);}
 	if(timeron){timer_start(T_RHSZ);}
 	/*
@@ -2547,127 +2474,128 @@ void rhs(){
 	 * zeta-direction flux differences
 	 * ---------------------------------------------------------------------
 	 */
-	tbb::parallel_for(tbb::blocked_range<size_t>(jst,jend),[&](const tbb::blocked_range<size_t>& r){
+	cilk_for(int j=ljst; j<ljend; j++){
 		int i, k, m;
 		double q;
-		double u21, u31, u41;
 		double tmp, utmp[ISIZ3][6], rtmp[ISIZ3][5];
+		double u21, u31, u41;
+		double u21i, u31i, u41i, u51i;
+		double u21j, u31j, u41j, u51j;
 		double u21k, u31k, u41k, u51k;
+		double u21im1, u31im1, u41im1, u51im1;
+		double u21jm1, u31jm1, u41jm1, u51jm1;
 		double u21km1, u31km1, u41km1, u51km1;
 		double flux[ISIZ1][5];
-
-		for(j=r.begin(); j!= r.end(); j++){
-			for(i=ist; i<iend; i++){
-				for(k=0; k<nz; k++){
-					utmp[k][0]=u[k][j][i][0];
-					utmp[k][1]=u[k][j][i][1];
-					utmp[k][2]=u[k][j][i][2];
-					utmp[k][3]=u[k][j][i][3];
-					utmp[k][4]=u[k][j][i][4];
-					utmp[k][5]=rho_i[k][j][i];
-				}
-				for(k=0; k<nz; k++){
-					flux[k][0]=utmp[k][3];
-					u41=utmp[k][3]*utmp[k][5];
-					q=qs[k][j][i];
-					flux[k][1]=utmp[k][1]*u41;
-					flux[k][2]=utmp[k][2]*u41;
-					flux[k][3]=utmp[k][3]*u41+C2*(utmp[k][4]-q);
-					flux[k][4]=(C1*utmp[k][4]-C2*q)*u41;
-				}
-				for(k=1; k<nz-1; k++){
-					for(m=0; m<5; m++){
-						rtmp[k][m]=rsd[k][j][i][m]
-							-tz2*(flux[k+1][m]-flux[k-1][m]);
-					}
-				}
-				for(k=1; k<nz; k++){
-					tmp=utmp[k][5];
-					u21k=tmp*utmp[k][1];
-					u31k=tmp*utmp[k][2];
-					u41k=tmp*utmp[k][3];
-					u51k=tmp*utmp[k][4];
-					tmp=utmp[k-1][5];
-					u21km1=tmp*utmp[k-1][1];
-					u31km1=tmp*utmp[k-1][2];
-					u41km1=tmp*utmp[k-1][3];
-					u51km1=tmp*utmp[k-1][4];
-					flux[k][1]=tz3*(u21k-u21km1);
-					flux[k][2]=tz3*(u31k-u31km1);
-					flux[k][3]=(4.0/3.0)*tz3*(u41k-u41km1);
-					flux[k][4]=0.50*(1.0-C1*C5)
-						*tz3*((u21k*u21k+u31k*u31k+u41k*u41k)
-								-(u21km1*u21km1+u31km1*u31km1+u41km1*u41km1))
-						+(1.0/6.0)
-						*tz3*(u41k*u41k-u41km1*u41km1)
-						+C1*C5*tz3*(u51k-u51km1);
-				}
-				for(k=1; k<nz-1; k++){
-					rtmp[k][0]=rtmp[k][0]
-						+dz1*tz1*(utmp[k-1][0]
-								-2.0*utmp[k][0]
-								+utmp[k+1][0]);
-					rtmp[k][1]=rtmp[k][1]
-						+tz3*C3*C4*(flux[k+1][1]-flux[k][1])
-						+dz2*tz1*(utmp[k-1][1]
-								-2.0*utmp[k][1]
-								+utmp[k+1][1]);
-					rtmp[k][2]=rtmp[k][2]
-						+tz3*C3*C4*(flux[k+1][2]-flux[k][2])
-						+dz3*tz1*(utmp[k-1][2]
-								-2.0*utmp[k][2]
-								+utmp[k+1][2]);
-					rtmp[k][3]=rtmp[k][3]
-						+tz3*C3*C4*(flux[k+1][3]-flux[k][3])
-						+dz4*tz1*(utmp[k-1][3]
-								-2.0*utmp[k][3]
-								+utmp[k+1][3]);
-					rtmp[k][4]=rtmp[k][4]
-						+tz3*C3*C4*(flux[k+1][4]-flux[k][4])
-						+dz5*tz1*(utmp[k-1][4]
-								-2.0*utmp[k][4]
-								+utmp[k+1][4]);
-				}
-				/*
-				 * ---------------------------------------------------------------------
-				 * fourth-order dissipation
-				 * ---------------------------------------------------------------------
-				 */
+		for(i=ist; i<iend; i++){
+			for(k=0; k<nz; k++){
+				utmp[k][0]=u[k][j][i][0];
+				utmp[k][1]=u[k][j][i][1];
+				utmp[k][2]=u[k][j][i][2];
+				utmp[k][3]=u[k][j][i][3];
+				utmp[k][4]=u[k][j][i][4];
+				utmp[k][5]=rho_i[k][j][i];
+			}
+			for(k=0; k<nz; k++){
+				flux[k][0]=utmp[k][3];
+				u41=utmp[k][3]*utmp[k][5];
+				q=qs[k][j][i];
+				flux[k][1]=utmp[k][1]*u41;
+				flux[k][2]=utmp[k][2]*u41;
+				flux[k][3]=utmp[k][3]*u41+C2*(utmp[k][4]-q);
+				flux[k][4]=(C1*utmp[k][4]-C2*q)*u41;
+			}
+			for(k=1; k<nz-1; k++){
 				for(m=0; m<5; m++){
-					rsd[1][j][i][m]=rtmp[1][m]
-						-dssp*(+5.0*utmp[1][m]
-								-4.0*utmp[2][m]
-								+utmp[3][m]);
-					rsd[2][j][i][m]=rtmp[2][m]
-						-dssp*(-4.0*utmp[1][m]
-								+6.0*utmp[2][m]
-								-4.0*utmp[3][m]
-								+utmp[4][m] );
-				}
-				for(k=3; k<nz-3; k++){
-					for(m=0; m<5; m++){
-						rsd[k][j][i][m]=rtmp[k][m]
-							-dssp*(utmp[k-2][m]
-									-4.0*utmp[k-1][m]
-									+6.0*utmp[k][m]
-									-4.0*utmp[k+1][m]
-									+utmp[k+2][m]);
-					}
-				}
-				for(m=0; m<5; m++){
-					rsd[nz-3][j][i][m]=rtmp[nz-3][m]
-						-dssp*(utmp[nz-5][m]
-								-4.0*utmp[nz-4][m]
-								+6.0*utmp[nz-3][m]
-								-4.0*utmp[nz-2][m]);
-					rsd[nz-2][j][i][m]=rtmp[nz-2][m]
-						-dssp*(utmp[nz-4][m]
-								-4.0*utmp[nz-3][m]
-								+5.0*utmp[nz-2][m]);
+					rtmp[k][m]=rsd[k][j][i][m]
+						-tz2*(flux[k+1][m]-flux[k-1][m]);
 				}
 			}
+			for(k=1; k<nz; k++){
+				tmp=utmp[k][5];
+				u21k=tmp*utmp[k][1];
+				u31k=tmp*utmp[k][2];
+				u41k=tmp*utmp[k][3];
+				u51k=tmp*utmp[k][4];
+				tmp=utmp[k-1][5];
+				u21km1=tmp*utmp[k-1][1];
+				u31km1=tmp*utmp[k-1][2];
+				u41km1=tmp*utmp[k-1][3];
+				u51km1=tmp*utmp[k-1][4];
+				flux[k][1]=tz3*(u21k-u21km1);
+				flux[k][2]=tz3*(u31k-u31km1);
+				flux[k][3]=(4.0/3.0)*tz3*(u41k-u41km1);
+				flux[k][4]=0.50*(1.0-C1*C5)
+					*tz3*((u21k*u21k+u31k*u31k+u41k*u41k)
+							-(u21km1*u21km1+u31km1*u31km1+u41km1*u41km1))
+					+(1.0/6.0)
+					*tz3*(u41k*u41k-u41km1*u41km1)
+					+C1*C5*tz3*(u51k-u51km1);
+			}
+			for(k=1; k<nz-1; k++){
+				rtmp[k][0]=rtmp[k][0]
+					+dz1*tz1*(utmp[k-1][0]
+							-2.0*utmp[k][0]
+							+utmp[k+1][0]);
+				rtmp[k][1]=rtmp[k][1]
+					+tz3*C3*C4*(flux[k+1][1]-flux[k][1])
+					+dz2*tz1*(utmp[k-1][1]
+							-2.0*utmp[k][1]
+							+utmp[k+1][1]);
+				rtmp[k][2]=rtmp[k][2]
+					+tz3*C3*C4*(flux[k+1][2]-flux[k][2])
+					+dz3*tz1*(utmp[k-1][2]
+							-2.0*utmp[k][2]
+							+utmp[k+1][2]);
+				rtmp[k][3]=rtmp[k][3]
+					+tz3*C3*C4*(flux[k+1][3]-flux[k][3])
+					+dz4*tz1*(utmp[k-1][3]
+							-2.0*utmp[k][3]
+							+utmp[k+1][3]);
+				rtmp[k][4]=rtmp[k][4]
+					+tz3*C3*C4*(flux[k+1][4]-flux[k][4])
+					+dz5*tz1*(utmp[k-1][4]
+							-2.0*utmp[k][4]
+							+utmp[k+1][4]);
+			}
+			/*
+			 * ---------------------------------------------------------------------
+			 * fourth-order dissipation
+			 * ---------------------------------------------------------------------
+			 */
+			for(m=0; m<5; m++){
+				rsd[1][j][i][m]=rtmp[1][m]
+					-dssp*(+5.0*utmp[1][m]
+							-4.0*utmp[2][m]
+							+utmp[3][m]);
+				rsd[2][j][i][m]=rtmp[2][m]
+					-dssp*(-4.0*utmp[1][m]
+							+6.0*utmp[2][m]
+							-4.0*utmp[3][m]
+							+utmp[4][m] );
+			}
+			for(k=3; k<nz-3; k++){
+				for(m=0; m<5; m++){
+					rsd[k][j][i][m]=rtmp[k][m]
+						-dssp*(utmp[k-2][m]
+								-4.0*utmp[k-1][m]
+								+6.0*utmp[k][m]
+								-4.0*utmp[k+1][m]
+								+utmp[k+2][m]);
+				}
+			}
+			for(m=0; m<5; m++){
+				rsd[nz-3][j][i][m]=rtmp[nz-3][m]
+					-dssp*(utmp[nz-5][m]
+							-4.0*utmp[nz-4][m]
+							+6.0*utmp[nz-3][m]
+							-4.0*utmp[nz-2][m]);
+				rsd[nz-2][j][i][m]=rtmp[nz-2][m]
+					-dssp*(utmp[nz-4][m]
+							-4.0*utmp[nz-3][m]
+							+5.0*utmp[nz-2][m]);
+			}
 		}
-	});
+	}
 	if(timeron){timer_stop(T_RHSZ);}
 	if(timeron){timer_stop(T_RHS);}
 }
@@ -2685,64 +2613,58 @@ void setbv(){
 	 */
 	int i, j, k, m;
 	double temp1[5], temp2[5];
+	const int lny=ny, lnz=nz;
 	/*
 	 * ---------------------------------------------------------------------
 	 * set the dependent variable values along the top and bottom faces
 	 * ---------------------------------------------------------------------
 	 */
-	tbb::parallel_for(tbb::blocked_range<size_t>(0,ny),[&](const tbb::blocked_range<size_t>& r){
-		int i, j, m;
+	cilk_for(int j=0; j<lny; j++){
+		int i, k, m;
 		double temp1[5], temp2[5];
-		
-		for(j=r.begin(); j!= r.end(); j++){
-			for(i=0; i<nx; i++){
-				exact(i, j, 0, temp1);
-				exact(i, j, nz-1, temp2);
-				for(m=0; m<5; m++){
-					u[0][j][i][m]=temp1[m];
-					u[nz-1][j][i][m]=temp2[m];
-				}
+		for(i=0; i<nx; i++){
+			exact(i, j, 0, temp1);
+			exact(i, j, nz-1, temp2);
+			for(m=0; m<5; m++){
+				u[0][j][i][m]=temp1[m];
+				u[nz-1][j][i][m]=temp2[m];
 			}
 		}
-	});
+	}
 	/*
 	 * ---------------------------------------------------------------------
 	 * set the dependent variable values along north and south faces
 	 * ---------------------------------------------------------------------
 	 */
-	tbb::parallel_for(tbb::blocked_range<size_t>(0,nz),[&](const tbb::blocked_range<size_t>& r){
-		int k, i, m;
+	cilk_for(int k=0; k<lnz; k++){
+		int i, j, m;
 		double temp1[5], temp2[5];
-		for(k=r.begin(); k != r.end(); k++){
-			for(i=0; i<nx; i++){
-				exact(i, 0, k, temp1);
-				exact(i, ny-1, k, temp2);
-				for(m=0; m<5; m++){
-					u[k][0][i][m]=temp1[m];
-					u[k][ny-1][i][m]=temp2[m];
-				}
+		for(i=0; i<nx; i++){
+			exact(i, 0, k, temp1);
+			exact(i, ny-1, k, temp2);
+			for(m=0; m<5; m++){
+				u[k][0][i][m]=temp1[m];
+				u[k][ny-1][i][m]=temp2[m];
 			}
 		}
-	});
+	}
 	/*
 	 * ---------------------------------------------------------------------
 	 * set the dependent variable values along east and west faces
 	 * ---------------------------------------------------------------------
 	 */
-	tbb::parallel_for(tbb::blocked_range<size_t>(0,nz),[&](const tbb::blocked_range<size_t>& r){
-		int k, j, m;
+	cilk_for(int k=0; k<lnz; k++){
+		int i, j, m;
 		double temp1[5], temp2[5];
-		for(k=r.begin(); k != r.end(); k++){
-			for(j=0; j<ny; j++){
-				exact(0, j, k, temp1);
-				exact(nx-1, j, k, temp2);
-				for(m=0; m<5; m++){
-					u[k][j][0][m]=temp1[m];
-					u[k][j][nx-1][m]=temp2[m];
-				}
+		for(j=0; j<ny; j++){
+			exact(0, j, k, temp1);
+			exact(nx-1, j, k, temp2);
+			for(m=0; m<5; m++){
+				u[k][j][0][m]=temp1[m];
+				u[k][j][nx-1][m]=temp2[m];
 			}
 		}
-	});
+	}
 }
 
 void setcoeff(){
@@ -2895,40 +2817,43 @@ void setiv(){
 	 * local variables
 	 * ---------------------------------------------------------------------
 	 */
-	tbb::parallel_for(tbb::blocked_range<size_t>(1,nz-1),[&](const tbb::blocked_range<size_t>& r){
-		int i, j, k, m;
+	int i, j, k, m;
+	double xi, eta, zeta;
+	double pxi, peta, pzeta;
+	double ue_1jk[5], ue_nx0jk[5], ue_i1k[5];
+	double ue_iny0k[5], ue_ij1[5], ue_ijnz[5];
+	const int lnz=nz;
+	cilk_for(int k=1; k<lnz-1; k++){
+		int i, j, m;
 		double xi, eta, zeta;
 		double pxi, peta, pzeta;
 		double ue_1jk[5], ue_nx0jk[5], ue_i1k[5];
 		double ue_iny0k[5], ue_ij1[5], ue_ijnz[5];
-
-		for(k=r.begin(); k != r.end(); k++){
-			zeta=((double)k)/(nz-1);
-			for(j=1; j<ny-1; j++){
-				eta=((double)j)/(ny0-1);
-				for(i=1; i<nx-1; i++){
-					xi=((double)i)/(nx0-1);
-					exact(0, j, k, ue_1jk);
-					exact(nx0-1, j, k, ue_nx0jk);
-					exact(i, 0, k, ue_i1k);
-					exact(i, ny0-1, k, ue_iny0k);
-					exact(i, j, 0, ue_ij1);
-					exact(i, j, nz-1, ue_ijnz);
-					for(m=0; m<5; m++){
-						pxi=(1.0-xi)*ue_1jk[m]
-							+xi*ue_nx0jk[m];
-						peta=(1.0-eta)*ue_i1k[m]
-							+eta*ue_iny0k[m];
-						pzeta=(1.0-zeta)*ue_ij1[m]
-							+zeta*ue_ijnz[m];
-						u[k][j][i][m]=pxi+peta+pzeta
-							-pxi*peta-peta*pzeta-pzeta*pxi
-							+pxi*peta*pzeta;
-					}
+		zeta=((double)k)/(nz-1);
+		for(j=1; j<ny-1; j++){
+			eta=((double)j)/(ny0-1);
+			for(i=1; i<nx-1; i++){
+				xi=((double)i)/(nx0-1);
+				exact(0, j, k, ue_1jk);
+				exact(nx0-1, j, k, ue_nx0jk);
+				exact(i, 0, k, ue_i1k);
+				exact(i, ny0-1, k, ue_iny0k);
+				exact(i, j, 0, ue_ij1);
+				exact(i, j, nz-1, ue_ijnz);
+				for(m=0; m<5; m++){
+					pxi=(1.0-xi)*ue_1jk[m]
+						+xi*ue_nx0jk[m];
+					peta=(1.0-eta)*ue_i1k[m]
+						+eta*ue_iny0k[m];
+					pzeta=(1.0-zeta)*ue_ij1[m]
+						+zeta*ue_ijnz[m];
+					u[k][j][i][m]=pxi+peta+pzeta
+						-pxi*peta-peta*pzeta-pzeta*pxi
+						+pxi*peta*pzeta;
 				}
 			}
 		}
-	});
+	}
 }
 
 /*
@@ -2943,10 +2868,12 @@ void ssor(int niter){
 	 * local variables
 	 * ---------------------------------------------------------------------
 	 */
-	int i, j, k, m, n;
+	int i;
 	int istep;
-	double tmp, tv[ISIZ2*(ISIZ1/2*2+1)*5];
+	double tmp;
+	static double tv[ISIZ2*(ISIZ1/2*2+1)*5];
 	double delunm[5];
+	const int lnz=nz, ljst=jst, ljend=jend, list=ist, liend=iend;
 	/*
 	 * ---------------------------------------------------------------------
 	 * begin pseudo-time stepping iterations
@@ -2959,21 +2886,19 @@ void ssor(int niter){
 	 * formed, if applicable on given architecture, before timestepping).
 	 * ---------------------------------------------------------------------
 	 */
-	tbb::parallel_for(tbb::blocked_range<size_t>(0,ISIZ2),[&](const tbb::blocked_range<size_t>& r){
-		int j, i, n, m;
-		for(j=r.begin(); j!= r.end(); j++){
-			for(i=0; i<ISIZ1; i++){
-				for(n=0; n<5; n++){
-					for(m=0; m<5; m++){
-						a[j][i][n][m]=0.0;
-						b[j][i][n][m]=0.0;
-						c[j][i][n][m]=0.0;
-						d[j][i][n][m]=0.0;
-					}
+	cilk_for(int j=0; j<ISIZ2; j++){
+		int i, n, m;
+		for(i=0; i<ISIZ1; i++){
+			for(n=0; n<5; n++){
+				for(m=0; m<5; m++){
+					a[j][i][n][m]=0.0;
+					b[j][i][n][m]=0.0;
+					c[j][i][n][m]=0.0;
+					d[j][i][n][m]=0.0;
 				}
 			}
 		}
-	});
+	}
 	for(i=1;i<=T_LAST;i++){timer_clear(i);}
 	/*
 	 * ---------------------------------------------------------------------
@@ -2997,6 +2922,7 @@ void ssor(int niter){
 			rsdnm);
 	for(i=1;i<=T_LAST;i++){timer_clear(i);}
 	timer_start(1);
+	NPB_WSP_BEGIN();
 	/*
 	 * ---------------------------------------------------------------------
 	 * the timestep loop
@@ -3012,117 +2938,53 @@ void ssor(int niter){
 		 * ---------------------------------------------------------------------
 		 */
 		if(timeron){timer_start(T_RHS);}
-		tbb::parallel_for(tbb::blocked_range<size_t>(1,nz-1),[&](const tbb::blocked_range<size_t>& r){
-			int k, j, i, m;
-			for(k=r.begin(); k!= r.end(); k++){
-				for(j=jst; j<jend; j++){
-					for(i=ist; i<iend; i++){
-						for(m=0; m<5; m++){
-							rsd[k][j][i][m]=dt*rsd[k][j][i][m];
-						}
+		cilk_for(int k=1; k<lnz-1; k++){
+			int i, j, m;
+			for(j=ljst; j<ljend; j++){
+				for(i=list; i<liend; i++){
+					for(m=0; m<5; m++){
+						rsd[k][j][i][m]=dt*rsd[k][j][i][m];
 					}
 				}
 			}
-		});
+		}
 		if(timeron){timer_stop(T_RHS);}
-		tbb::parallel_for(tbb::blocked_range<size_t>(0,num_workers),[&](const tbb::blocked_range<size_t>& r){
-			int k, worker_id;
-			for(worker_id=r.begin(); worker_id != r.end(); worker_id++){
-				for(k=1; k<nz-1; k++){
-					/*
-					 * ---------------------------------------------------------------------
-					 * form the lower triangular part of the jacobian matrix
-					 * ---------------------------------------------------------------------
-					 */
-					if(timeron){timer_start(T_JACLD);}
-					jacld(k, worker_id);
-					if(timeron){timer_stop(T_JACLD);}
-					/*
-					 * ---------------------------------------------------------------------
-					 * perform the lower triangular solution
-					 * ---------------------------------------------------------------------
-					 */
-					if(timeron){timer_start(T_BLTS);}
-					blts(	nx,
-							ny,
-							nz,
-							k,
-							omega,
-							rsd,
-							a,
-							b,
-							c,
-							d,
-							ist,
-							iend,
-							jst,
-							jend,
-							nx0,
-							ny0,
-							worker_id);
-					if(timeron){timer_stop(T_BLTS);}
-				}
-			}
-		});
-		tbb::parallel_for(tbb::blocked_range<size_t>(0,num_workers),[&](const tbb::blocked_range<size_t>& r){
-			int k, worker_id;
-			double tv[ISIZ2*(ISIZ1/2*2+1)*5];
-			for(worker_id=r.begin(); worker_id != r.end(); worker_id++){
-				for(k=nz-2; k>0; k--){
-					/*
-					 * ---------------------------------------------------------------------
-					 * form the strictly upper triangular part of the jacobian matrix
-					 * ---------------------------------------------------------------------
-					 */
-					if(timeron){timer_start(T_JACU);}
-					jacu(k, worker_id);
-					if(timeron){timer_stop(T_JACU);}
-					/*
-					 * ---------------------------------------------------------------------
-					 * perform the upper triangular solution
-					 * ---------------------------------------------------------------------
-					 */
-					if(timeron){timer_start(T_BUTS);}
-					buts(	nx,
-							ny,
-							nz,
-							k,
-							omega,
-							rsd,
-							tv,
-							d,
-							a,
-							b,
-							c,
-							ist,
-							iend,
-							jst,
-							jend,
-							nx0,
-							ny0,
-							worker_id);
-					if(timeron){timer_stop(T_BUTS);}
-				}
-			}
-		});
+		/*
+		 * ---------------------------------------------------------------------
+		 * form the lower triangular part of the jacobian matrix and
+		 * perform the lower triangular solution, as a tiled wavefront
+		 * (jacld time is included in blts)
+		 * ---------------------------------------------------------------------
+		 */
+		if(timeron){timer_start(T_BLTS);}
+		ssor_lower();
+		if(timeron){timer_stop(T_BLTS);}
+		/*
+		 * ---------------------------------------------------------------------
+		 * form the strictly upper triangular part of the jacobian matrix and
+		 * perform the upper triangular solution, as a tiled wavefront
+		 * (jacu time is included in buts)
+		 * ---------------------------------------------------------------------
+		 */
+		if(timeron){timer_start(T_BUTS);}
+		ssor_upper(tv);
+		if(timeron){timer_stop(T_BUTS);}
 		/*
 		 * ---------------------------------------------------------------------
 		 * update the variables
 		 * ---------------------------------------------------------------------
 		 */
 		if(timeron){timer_start(T_ADD);}
-		tbb::parallel_for(tbb::blocked_range<size_t>(1,nz-1),[&](const tbb::blocked_range<size_t>& r){
-			int k, j, i, m;
-			for(k=r.begin(); k!= r.end(); k++){
-				for(j=jst; j<jend; j++){
-					for(i=ist; i<iend; i++){
-						for(m=0; m<5; m++){
-							u[k][j][i][m]=u[k][j][i][m]+tmp*rsd[k][j][i][m];
-						}
+		cilk_for(int k=1; k<lnz-1; k++){
+			int i, j, m;
+			for(j=ljst; j<ljend; j++){
+				for(i=list; i<liend; i++){
+					for(m=0; m<5; m++){
+						u[k][j][i][m]=u[k][j][i][m]+tmp*rsd[k][j][i][m];
 					}
 				}
 			}
-		});
+		}
 		if(timeron){timer_stop(T_ADD);}
 		/*
 		 * ---------------------------------------------------------------------
@@ -3180,8 +3042,103 @@ void ssor(int niter){
 			break;
 		}
 	}
+	if(niter>1){NPB_WSP_END("lu");}
 	timer_stop(1);
 	maxtime=timer_read(1);
+}
+
+/*
+ * ---------------------------------------------------------------------
+ * lower sweep of one SSOR iteration as a tiled wavefront (DC-11).
+ * NPB-SER does, for k = 1 .. nz-2: jacld(k) for all rows, then blts(k)
+ * for all rows. Here plane k is cut into row blocks J of NPB_CILK_LU_H
+ * rows; tile (k, J) runs jacld and then blts on its rows only. blts at
+ * (k, j) reads rsd at (k-1, j) and (k, j-1), so tile (k, J) needs
+ * tiles (k-1, J) and (k, J-1). Diagonal t holds the tiles with
+ * (k-1) + J = t; the diagonals run in order and the tiles of a
+ * diagonal in parallel. Tiles of one diagonal lie on different planes
+ * and different rows, so their rows of a, b, c, d (indexed [j][i])
+ * never overlap. No tile waits for another inside a diagonal.
+ * ---------------------------------------------------------------------
+ */
+static void ssor_lower(){
+	const int h=NPB_CILK_LU_H;
+	const int nk=nz-2;
+	const int lj0=jst, lj1=jend;
+	const int nb=(lj1-lj0+h-1)/h;
+	const int ndiag=nk+nb-1;
+	for(int t=0; t<ndiag; t++){
+		const int first=(t-nk+1>0)?t-nk+1:0;
+		const int last=(t<nb-1)?t:nb-1;
+		cilk_for(int jb=first; jb<=last; jb++){
+			const int k=1+t-jb;
+			const int j0=lj0+jb*h;
+			const int j1=(j0+h<lj1)?j0+h:lj1;
+			jacld(k, j0, j1);
+			blts(	nx,
+					ny,
+					nz,
+					k,
+					omega,
+					rsd,
+					a,
+					b,
+					c,
+					d,
+					ist,
+					iend,
+					j0,
+					j1,
+					nx0,
+					ny0);
+		}
+	}
+}
+
+/*
+ * ---------------------------------------------------------------------
+ * upper sweep of one SSOR iteration: the mirror image of ssor_lower.
+ * NPB-SER does, for k = nz-2 .. 1: jacu(k), then buts(k) with j and i
+ * descending. buts at (k, j) reads rsd at (k+1, j) and (k, j+1), so
+ * tile (k, J) needs tiles (k+1, J) and (k, J+1). Diagonal t holds the
+ * tiles with (nz-2-k) + (nb-1-J) = t. tv is indexed [j][i] like a, b,
+ * c, d, so tiles of one diagonal use disjoint rows of it too.
+ * ---------------------------------------------------------------------
+ */
+static void ssor_upper(double* tv){
+	const int h=NPB_CILK_LU_H;
+	const int nk=nz-2;
+	const int lj0=jst, lj1=jend;
+	const int nb=(lj1-lj0+h-1)/h;
+	const int ndiag=nk+nb-1;
+	for(int t=0; t<ndiag; t++){
+		const int first=(t-nk+1>0)?t-nk+1:0;
+		const int last=(t<nb-1)?t:nb-1;
+		cilk_for(int rb=first; rb<=last; rb++){
+			const int k=nk-(t-rb);
+			const int jb=nb-1-rb;
+			const int j0=lj0+jb*h;
+			const int j1=(j0+h<lj1)?j0+h:lj1;
+			jacu(k, j0, j1);
+			buts(	nx,
+					ny,
+					nz,
+					k,
+					omega,
+					rsd,
+					tv,
+					d,
+					a,
+					b,
+					c,
+					ist,
+					iend,
+					j0,
+					j1,
+					nx0,
+					ny0);
+		}
+	}
 }
 
 /*
