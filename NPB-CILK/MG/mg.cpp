@@ -35,7 +35,6 @@ Authors of the Fortran code:
 	P. Frederickson
 	A. Woo
 	M. Yarrow
-	H. Jin
 
 ------------------------------------------------------------------------------
 
@@ -49,19 +48,16 @@ Authors of the C++ code:
 
 ------------------------------------------------------------------------------
 
-The Intel TBB version is a parallel implementation of the serial C++ version
-Intel TBB version: https://github.com/GMAP/NPB-CPP/tree/master/NPB-TBB
+The OpenCilk version is a parallel implementation of the serial C++ version
+OpenCilk version: https://github.com/GMAP/NPB-CPP/tree/master/NPB-CILK
 
-Authors of the Intel TBB code:
-	Júnior Löff <loffjh@gmail.com>
-	
+The OpenCilk code is derived from the Intel TBB version by Júnior Löff.
+Authors of the OpenCilk code:
+	William Shaddix
 */
 
-#include "tbb/parallel_for.h"
-#include "tbb/blocked_range.h"
-#include "tbb/task_scheduler_init.h"
-#include "tbb/mutex.h"
 #include "../common/npb-CPP.hpp"
+#include "../common/npb-cilk.hpp"
 #include "npbparams.hpp"
 
 #define NM (2+(1<<LM)) /* actual dimension including ghost cells for communications */
@@ -113,6 +109,15 @@ static double (*r)=(double*)malloc(sizeof(double)*(NR));
 static int is1, is2, is3, ie1, ie2, ie3, lt, lb;
 static boolean timeron;
 
+/* partial result of norm2u3: sum of squares and largest magnitude */
+struct norm_acc{ double s, a; };
+struct norm_op{
+	static void apply(norm_acc& into, const norm_acc& from){
+		into.s += from.s;
+		if(from.a > into.a){into.a = from.a;}
+	}
+};
+
 /* function prototypes */
 static void bubble(double ten[][MM], int j1[][MM], int j2[][MM], int j3[][MM], int m, int ind);
 static void comm3(void* pointer_u, int n1, int n2, int n3, int kk);
@@ -128,9 +133,6 @@ static void setup(int* n1, int* n2, int* n3, int k);
 static void showall(void* pointer_z, int n1, int n2, int n3);
 static void zero3(void* pointer_z, int n1, int n2, int n3);
 static void zran3(void* pointer_z, int n1, int n2, int n3, int nx, int ny, int k);
-
-int num_workers;
-tbb::mutex critical_section;
 
 /* mg */
 int main(int argc, char *argv[]){
@@ -161,14 +163,6 @@ int main(int argc, char *argv[]){
 	for(i=T_INIT; i<T_LAST; i++){
 		timer_clear(i);
 	}
-
-    if(const char * nw = std::getenv("TBB_NUM_THREADS")) {
-        num_workers = atoi(nw);
-    } else {
-        num_workers = 1;
-    }
-    
-    tbb::task_scheduler_init init(num_workers);
 
 	timer_start(T_INIT);	
 
@@ -294,7 +288,7 @@ int main(int argc, char *argv[]){
 
 	norm2u3(v,n1,n2,n3,&rnm2,&rnmu,nx[lt],ny[lt],nz[lt]);
 
-	printf("\n\n NAS Parallel Benchmarks 4.1 Parallel C++ version with Intel TBB - MG Benchmark\n\n");
+	printf("\n\n NAS Parallel Benchmarks 4.1 Parallel C++ version with OpenCilk - MG Benchmark\n\n");
 	printf(" Size: %3dx%3dx%3d (class_npb %1c)\n", nx[lt], ny[lt], nz[lt], class_npb);
 	printf(" Iterations: %3d\n", nit);
 
@@ -322,6 +316,7 @@ int main(int argc, char *argv[]){
 		timer_clear(i);
 	}
 	timer_start(T_BENCH);
+	NPB_WSP_BEGIN();
 
 	if(timeron){timer_start(T_RESID2);}
 	resid(u,v,r,n1,n2,n3,a,k);
@@ -340,6 +335,7 @@ int main(int argc, char *argv[]){
 	norm2u3(r,n1,n2,n3,&rnm2,&rnmu,nx[lt],ny[lt],nz[lt]);
 
 	timer_stop(T_BENCH);
+	NPB_WSP_END("mg");
 	t = timer_read(T_BENCH);    	
 
 	verified = FALSE;
@@ -391,7 +387,6 @@ int main(int argc, char *argv[]){
 		mflops = 0.0;
 	}
 
-	setenv("TBB_NUM_THREADS","1",0);
 	c_print_results((char*)"MG",
 			class_npb,
 			nx[lt],
@@ -406,7 +401,7 @@ int main(int argc, char *argv[]){
 			(char*)COMPILETIME,
 			(char*)COMPILERVERSION,
 			(char*)LIBVERSION,
-			std::getenv("TBB_NUM_THREADS"),
+			npb_cilk::nworkers_string(),
 			(char*)CS1,
 			(char*)CS2,
 			(char*)CS3,
@@ -500,58 +495,38 @@ static void bubble(double ten[][MM], int j1[][MM], int j2[][MM], int j3[][MM], i
  * ---------------------------------------------------------------------
  */
 static void comm3(void* pointer_u, int n1, int n2, int n3, int kk){
+#ifdef __clang__
+		using custom_cast = double (*)[n2][n1];
+		custom_cast u = reinterpret_cast<custom_cast>(pointer_u);
+#else
+		double (*u)[n2][n1] = (double (*)[n2][n1])pointer_u;
+#endif
 
-	int i1, i2, i3;
 	if(timeron){timer_start(T_COMM3);}
-	/* axis = 1 */
-	tbb::parallel_for(tbb::blocked_range<size_t>(0, n3-1,(int)(n3/num_workers)-1), [&](const tbb::blocked_range<size_t>& r_tbb){
-		int i3, i2;
-#ifdef __clang__
-		using custom_cast = double (*)[n2][n1];
-		custom_cast u = reinterpret_cast<custom_cast>(pointer_u);
-#else
-		double (*u)[n2][n1] = (double (*)[n2][n1])pointer_u;
-#endif
-
-		for(i3 = r_tbb.begin(); i3 != r_tbb.end(); i3++) {
-			for(i2 = 1; i2 < n2-1; i2++){
-				u[i3][i2][0] = u[i3][i2][n1-2];
-				u[i3][i2][n1-1] = u[i3][i2][1];			
-			}
+	/*
+	 * axes 1 and 2 in one loop over i3, as in NPB-OMP: axis 2 of plane i3
+	 * reads only values that axis 1 wrote in the same plane, so every
+	 * value is the same as with the two separate NPB-SER loops
+	 */
+	cilk_for(int i3 = 1; i3 < n3-1; i3++){
+		/* axis = 1 */
+		for(int i2 = 1; i2 < n2-1; i2++){
+			u[i3][i2][0] = u[i3][i2][n1-2];
+			u[i3][i2][n1-1] = u[i3][i2][1];			
 		}
-	});
-	/* axis = 2 */
-	tbb::parallel_for(tbb::blocked_range<size_t>(0, n3-1,(int)(n3/num_workers)-1), [&](const tbb::blocked_range<size_t>& r_tbb){
-		int i3, i1;
-#ifdef __clang__
-		using custom_cast = double (*)[n2][n1];
-		custom_cast u = reinterpret_cast<custom_cast>(pointer_u);
-#else
-		double (*u)[n2][n1] = (double (*)[n2][n1])pointer_u;
-#endif
-		for(i3 = r_tbb.begin(); i3 != r_tbb.end(); i3++) {
-			for(i1 = 0; i1 < n1; i1++){
-				u[i3][0][i1] = u[i3][n2-2][i1];
-				u[i3][n2-1][i1] = u[i3][1][i1];			
-			}
+		/* axis = 2 */
+		for(int i1 = 0; i1 < n1; i1++){
+			u[i3][0][i1] = u[i3][n2-2][i1];
+			u[i3][n2-1][i1] = u[i3][1][i1];			
 		}
-	});
+	}
 	/* axis = 3 */
-	tbb::parallel_for(tbb::blocked_range<size_t>(0, n2,(int)(n2/num_workers)-1), [&](const tbb::blocked_range<size_t>& r_tbb){
-		int i2, i1;
-#ifdef __clang__
-		using custom_cast = double (*)[n2][n1];
-		custom_cast u = reinterpret_cast<custom_cast>(pointer_u);
-#else
-		double (*u)[n2][n1] = (double (*)[n2][n1])pointer_u;
-#endif
-		for(i2 = r_tbb.begin(); i2 != r_tbb.end(); i2++) {
-			for(i1 = 0; i1 < n1; i1++){
-				u[0][i2][i1] = u[n3-2][i2][i1];
-				u[n3-1][i2][i1] = u[1][i2][i1];			
-			}
+	cilk_for(int i2 = 0; i2 < n2; i2++){
+		for(int i1 = 0; i1 < n1; i1++){
+			u[0][i2][i1] = u[n3-2][i2][i1];
+			u[n3-1][i2][i1] = u[1][i2][i1];			
 		}
-	});
+	}
 	if(timeron){timer_stop(T_COMM3);}
 }
 
@@ -576,9 +551,9 @@ static void interp(void* pointer_z, int mm1, int mm2, int mm3, void* pointer_u, 
 #else
 	double (*z)[mm2][mm1] = (double (*)[mm2][mm1])pointer_z;
 	double (*u)[n2][n1] = (double (*)[n2][n1])pointer_u;
-#endif		
+#endif
 
-	int i3, i2, i1, d1, d2, d3, t1, t2, t3;
+	int d1, d2, d3, t1, t2, t3;
 
 	/* 
 	 * --------------------------------------------------------------------
@@ -587,58 +562,46 @@ static void interp(void* pointer_z, int mm1, int mm2, int mm3, void* pointer_u, 
 	 * integer m
 	 * parameter( m=535 )
 	 * --------------------------------------------------------------------
+	 * z1, z2, z3 are scratch rows, private to each i3 iteration below
 	 */
-	double z1[M], z2[M], z3[M];
 
 	if(timeron){timer_start(T_INTERP);}
 	if(n1 != 3 && n2 != 3 && n3 != 3){
-		tbb::parallel_for(tbb::blocked_range<size_t>(0, mm3-1,(int)(mm3/num_workers)-1), [&](const tbb::blocked_range<size_t>& r_tbb){
-        	double z1[M], z2[M], z3[M];
-        	int i3, i2, i1;
-#ifdef __clang__
-			using custom_cast = double (*)[mm2][mm1];
-			custom_cast z = reinterpret_cast<custom_cast>(pointer_z);
-			using custom_cast2 = double (*)[n2][n1];
-			custom_cast2 u = reinterpret_cast<custom_cast2>(pointer_u);
-#else
-			double (*z)[mm2][mm1] = (double (*)[mm2][mm1])pointer_z;
-			double (*u)[n2][n1] = (double (*)[n2][n1])pointer_u;
-#endif		
-
-        	for(i3 = r_tbb.begin(); i3 != r_tbb.end(); i3++) {
-				for(i2 = 0; i2 < mm2-1; i2++){
-					for(i1 = 0; i1 < mm1; i1++){
-						z1[i1] = z[i3][i2+1][i1] + z[i3][i2][i1];
-						z2[i1] = z[i3+1][i2][i1] + z[i3][i2][i1];
-						z3[i1] = z[i3+1][i2+1][i1] + z[i3+1][i2][i1] + z1[i1];
-					}
-					for(i1 = 0; i1 < mm1-1; i1++){
-						u[2*i3][2*i2][2*i1] = u[2*i3][2*i2][2*i1]
-							+z[i3][i2][i1];
-						u[2*i3][2*i2][2*i1+1] = u[2*i3][2*i2][2*i1+1]
-							+0.5*(z[i3][i2][i1+1]+z[i3][i2][i1]);
-					}
-					for(i1 = 0; i1 < mm1-1; i1++){
-						u[2*i3][2*i2+1][2*i1] = u[2*i3][2*i2+1][2*i1]
-							+0.5 * z1[i1];
-						u[2*i3][2*i2+1][2*i1+1] = u[2*i3][2*i2+1][2*i1+1]
-							+0.25*( z1[i1] + z1[i1+1] );
-					}
-					for(i1 = 0; i1 < mm1-1; i1++){
-						u[2*i3+1][2*i2][2*i1] = u[2*i3+1][2*i2][2*i1]
-							+0.5 * z2[i1];
-						u[2*i3+1][2*i2][2*i1+1] = u[2*i3+1][2*i2][2*i1+1]
-							+0.25*( z2[i1] + z2[i1+1] );
-					}
-					for(i1 = 0; i1 < mm1-1; i1++){
-						u[2*i3+1][2*i2+1][2*i1] = u[2*i3+1][2*i2+1][2*i1]
-							+0.25* z3[i1];
-						u[2*i3+1][2*i2+1][2*i1+1] = u[2*i3+1][2*i2+1][2*i1+1]
-							+0.125*( z3[i1] + z3[i1+1] );
-					}
+		cilk_for(int i3 = 0; i3 < mm3-1; i3++){
+			double z1[M], z2[M], z3[M];
+			int i2, i1;
+			for(i2 = 0; i2 < mm2-1; i2++){
+				for(i1 = 0; i1 < mm1; i1++){
+					z1[i1] = z[i3][i2+1][i1] + z[i3][i2][i1];
+					z2[i1] = z[i3+1][i2][i1] + z[i3][i2][i1];
+					z3[i1] = z[i3+1][i2+1][i1] + z[i3+1][i2][i1] + z1[i1];
+				}
+				for(i1 = 0; i1 < mm1-1; i1++){
+					u[2*i3][2*i2][2*i1] = u[2*i3][2*i2][2*i1]
+						+z[i3][i2][i1];
+					u[2*i3][2*i2][2*i1+1] = u[2*i3][2*i2][2*i1+1]
+						+0.5*(z[i3][i2][i1+1]+z[i3][i2][i1]);
+				}
+				for(i1 = 0; i1 < mm1-1; i1++){
+					u[2*i3][2*i2+1][2*i1] = u[2*i3][2*i2+1][2*i1]
+						+0.5 * z1[i1];
+					u[2*i3][2*i2+1][2*i1+1] = u[2*i3][2*i2+1][2*i1+1]
+						+0.25*( z1[i1] + z1[i1+1] );
+				}
+				for(i1 = 0; i1 < mm1-1; i1++){
+					u[2*i3+1][2*i2][2*i1] = u[2*i3+1][2*i2][2*i1]
+						+0.5 * z2[i1];
+					u[2*i3+1][2*i2][2*i1+1] = u[2*i3+1][2*i2][2*i1+1]
+						+0.25*( z2[i1] + z2[i1+1] );
+				}
+				for(i1 = 0; i1 < mm1-1; i1++){
+					u[2*i3+1][2*i2+1][2*i1] = u[2*i3+1][2*i2+1][2*i1]
+						+0.25* z3[i1];
+					u[2*i3+1][2*i2+1][2*i1+1] = u[2*i3+1][2*i2+1][2*i1+1]
+						+0.125*( z3[i1] + z3[i1+1] );
 				}
 			}
-		});
+		}
 	}else{
 		if(n1 == 3){
 			d1 = 2;
@@ -661,90 +624,66 @@ static void interp(void* pointer_z, int mm1, int mm2, int mm3, void* pointer_u, 
 			d3 = 1;
 			t3 = 0;
 		}
-		tbb::parallel_for(tbb::blocked_range<size_t>(d3, mm3,(int)((mm3-d3)/num_workers)-1), [&](const tbb::blocked_range<size_t>& r_tbb){
-        	int i3, i2, i1;
-#ifdef __clang__
-			using custom_cast = double (*)[mm2][mm1];
-			custom_cast z = reinterpret_cast<custom_cast>(pointer_z);
-			using custom_cast2 = double (*)[n2][n1];
-			custom_cast2 u = reinterpret_cast<custom_cast2>(pointer_u);
-#else
-			double (*z)[mm2][mm1] = (double (*)[mm2][mm1])pointer_z;
-			double (*u)[n2][n1] = (double (*)[n2][n1])pointer_u;
-#endif	
-
-        	for(i3 = r_tbb.begin(); i3 != r_tbb.end(); i3++) {
-				for(i2 = d2; i2 <= mm2-1; i2++){
-					for(i1 = d1; i1 <= mm1-1; i1++){
-						u[2*i3-d3-1][2*i2-d2-1][2*i1-d1-1] =
-							u[2*i3-d3-1][2*i2-d2-1][2*i1-d1-1]
-							+z[i3-1][i2-1][i1-1];
-					}
-					for(i1 = 1; i1 <= mm1-1; i1++){
-						u[2*i3-d3-1][2*i2-d2-1][2*i1-t1-1] =
-							u[2*i3-d3-1][2*i2-d2-1][2*i1-t1-1]
-							+0.5*(z[i3-1][i2-1][i1]+z[i3-1][i2-1][i1-1]);
-					}
+		cilk_for(int i3 = d3; i3 <= mm3-1; i3++){
+			int i2, i1;
+			for(i2 = d2; i2 <= mm2-1; i2++){
+				for(i1 = d1; i1 <= mm1-1; i1++){
+					u[2*i3-d3-1][2*i2-d2-1][2*i1-d1-1] =
+						u[2*i3-d3-1][2*i2-d2-1][2*i1-d1-1]
+						+z[i3-1][i2-1][i1-1];
 				}
-				for(i2 = 1; i2 <= mm2-1; i2++){
-					for ( i1 = d1; i1 <= mm1-1; i1++) {
-						u[2*i3-d3-1][2*i2-t2-1][2*i1-d1-1] =
-							u[2*i3-d3-1][2*i2-t2-1][2*i1-d1-1]
-							+0.5*(z[i3-1][i2][i1-1]+z[i3-1][i2-1][i1-1]);
-					}
-					for(i1 = 1; i1 <= mm1-1; i1++){
-						u[2*i3-d3-1][2*i2-t2-1][2*i1-t1-1] =
-							u[2*i3-d3-1][2*i2-t2-1][2*i1-t1-1]
-							+0.25*(z[i3-1][i2][i1]+z[i3-1][i2-1][i1]
-									+z[i3-1][i2][i1-1]+z[i3-1][i2-1][i1-1]);
-					}
+				for(i1 = 1; i1 <= mm1-1; i1++){
+					u[2*i3-d3-1][2*i2-d2-1][2*i1-t1-1] =
+						u[2*i3-d3-1][2*i2-d2-1][2*i1-t1-1]
+						+0.5*(z[i3-1][i2-1][i1]+z[i3-1][i2-1][i1-1]);
 				}
 			}
-		});
-		tbb::parallel_for(tbb::blocked_range<size_t>(1, mm3,(int)(mm3/num_workers)-1), [&](const tbb::blocked_range<size_t>& r_tbb){
-        	int i3, i2, i1;
-#ifdef __clang__
-			using custom_cast = double (*)[mm2][mm1];
-			custom_cast z = reinterpret_cast<custom_cast>(pointer_z);
-			using custom_cast2 = double (*)[n2][n1];
-			custom_cast2 u = reinterpret_cast<custom_cast2>(pointer_u);
-#else
-			double (*z)[mm2][mm1] = (double (*)[mm2][mm1])pointer_z;
-			double (*u)[n2][n1] = (double (*)[n2][n1])pointer_u;
-#endif	
-
-        	for(i3 = r_tbb.begin(); i3 != r_tbb.end(); i3++) {
-				for(i2 = d2; i2 <= mm2-1; i2++){
-					for(i1 = d1; i1 <= mm1-1; i1++){
-						u[2*i3-t3-1][2*i2-d2-1][2*i1-d1-1] =
-							u[2*i3-t3-1][2*i2-d2-1][2*i1-d1-1]
-							+0.5*(z[i3][i2-1][i1-1]+z[i3-1][i2-1][i1-1]);
-					}
-					for(i1 = 1; i1 <= mm1-1; i1++){
-						u[2*i3-t3-1][2*i2-d2-1][2*i1-t1-1] =
-							u[2*i3-t3-1][2*i2-d2-1][2*i1-t1-1]
-							+0.25*(z[i3][i2-1][i1]+z[i3][i2-1][i1-1]
-									+z[i3-1][i2-1][i1]+z[i3-1][i2-1][i1-1]);
-					}
+			for(i2 = 1; i2 <= mm2-1; i2++){
+				for ( i1 = d1; i1 <= mm1-1; i1++) {
+					u[2*i3-d3-1][2*i2-t2-1][2*i1-d1-1] =
+						u[2*i3-d3-1][2*i2-t2-1][2*i1-d1-1]
+						+0.5*(z[i3-1][i2][i1-1]+z[i3-1][i2-1][i1-1]);
 				}
-				for(i2 = 1; i2 <= mm2-1; i2++){
-					for (i1 = d1; i1 <= mm1-1; i1++){
-						u[2*i3-t3-1][2*i2-t2-1][2*i1-d1-1] =
-							u[2*i3-t3-1][2*i2-t2-1][2*i1-d1-1]
-							+0.25*(z[i3][i2][i1-1]+z[i3][i2-1][i1-1]
-									+z[i3-1][i2][i1-1]+z[i3-1][i2-1][i1-1]);
-					}
-					for(i1 = 1; i1 <= mm1-1; i1++){
-						u[2*i3-t3-1][2*i2-t2-1][2*i1-t1-1] =
-							u[2*i3-t3-1][2*i2-t2-1][2*i1-t1-1]
-							+0.125*(z[i3][i2][i1]+z[i3][i2-1][i1]
-									+z[i3][i2][i1-1]+z[i3][i2-1][i1-1]
-									+z[i3-1][i2][i1]+z[i3-1][i2-1][i1]
-									+z[i3-1][i2][i1-1]+z[i3-1][i2-1][i1-1]);
-					}
+				for(i1 = 1; i1 <= mm1-1; i1++){
+					u[2*i3-d3-1][2*i2-t2-1][2*i1-t1-1] =
+						u[2*i3-d3-1][2*i2-t2-1][2*i1-t1-1]
+						+0.25*(z[i3-1][i2][i1]+z[i3-1][i2-1][i1]
+								+z[i3-1][i2][i1-1]+z[i3-1][i2-1][i1-1]);
 				}
 			}
-		});
+		}
+		cilk_for(int i3 = 1; i3 <= mm3-1; i3++){
+			int i2, i1;
+			for(i2 = d2; i2 <= mm2-1; i2++){
+				for(i1 = d1; i1 <= mm1-1; i1++){
+					u[2*i3-t3-1][2*i2-d2-1][2*i1-d1-1] =
+						u[2*i3-t3-1][2*i2-d2-1][2*i1-d1-1]
+						+0.5*(z[i3][i2-1][i1-1]+z[i3-1][i2-1][i1-1]);
+				}
+				for(i1 = 1; i1 <= mm1-1; i1++){
+					u[2*i3-t3-1][2*i2-d2-1][2*i1-t1-1] =
+						u[2*i3-t3-1][2*i2-d2-1][2*i1-t1-1]
+						+0.25*(z[i3][i2-1][i1]+z[i3][i2-1][i1-1]
+								+z[i3-1][i2-1][i1]+z[i3-1][i2-1][i1-1]);
+				}
+			}
+			for(i2 = 1; i2 <= mm2-1; i2++){
+				for (i1 = d1; i1 <= mm1-1; i1++){
+					u[2*i3-t3-1][2*i2-t2-1][2*i1-d1-1] =
+						u[2*i3-t3-1][2*i2-t2-1][2*i1-d1-1]
+						+0.25*(z[i3][i2][i1-1]+z[i3][i2-1][i1-1]
+								+z[i3-1][i2][i1-1]+z[i3-1][i2-1][i1-1]);
+				}
+				for(i1 = 1; i1 <= mm1-1; i1++){
+					u[2*i3-t3-1][2*i2-t2-1][2*i1-t1-1] =
+						u[2*i3-t3-1][2*i2-t2-1][2*i1-t1-1]
+						+0.125*(z[i3][i2][i1]+z[i3][i2-1][i1]
+								+z[i3][i2][i1-1]+z[i3][i2-1][i1-1]
+								+z[i3-1][i2][i1]+z[i3-1][i2-1][i1]
+								+z[i3-1][i2][i1-1]+z[i3-1][i2-1][i1-1]);
+				}
+			}
+		}
 	}
 	if(timeron){timer_stop(T_INTERP);}
 
@@ -826,49 +765,40 @@ static void mg3P(double u[], double v[], double r[], double a[4], double c[4], i
  * ---------------------------------------------------------------------
  */
 static void norm2u3(void* pointer_r, int n1, int n2, int n3, double* rnm2, double* rnmu, int nx, int ny, int nz){
-	double s, a;
-	int i3, i2, i1;
+#ifdef __clang__
+		using custom_cast = double (*)[n2][n1];
+		custom_cast r = reinterpret_cast<custom_cast>(pointer_r);
+#else
+		double (*r)[n2][n1] = (double (*)[n2][n1])pointer_r;
+#endif		
 
 	double dn;
 
 	if(timeron){timer_start(T_NORM2);}
 	dn = 1.0*nx*ny*nz;
 
-	s = 0.0;
-	*rnmu = 0.0;
-
-	tbb::parallel_for(tbb::blocked_range<size_t>(1, n3-1,(int)(n3/num_workers)-1), [&](const tbb::blocked_range<size_t>& r_tbb){
-#ifdef __clang__
-		using custom_cast = double (*)[n2][n1];
-		custom_cast r = reinterpret_cast<custom_cast>(pointer_r);
-#else
-		double (*r)[n2][n1] = (double (*)[n2][n1])pointer_r;
-#endif
-		
-        int i3, i2, i1;
-        double s_worker, a_worker;
-        double a;
-        s_worker = 0.0;
-        a_worker = 0.0;
-
-		for(i3 = r_tbb.begin(); i3 != r_tbb.end(); i3++) {
-			for(i2 = 1; i2 < n2-1; i2++){
-				for(i1 = 1; i1 < n1-1; i1++){
-					s_worker += r[i3][i2][i1] * r[i3][i2][i1];
+	/*
+	 * fixed-block reduction over i3 (DC-6): each block runs the NPB-SER
+	 * loop into its own (s, rnmu) pair; the sums are added and the
+	 * maxima compared in block order, so the result does not depend
+	 * on the number of workers
+	 */
+	norm_acc total = npb_cilk::reduce<norm_acc, norm_op>(1, n3-1,
+			[&](long i3b, long i3e, norm_acc& acc){
+		double a;
+		for(int i3 = i3b; i3 < i3e; i3++){
+			for(int i2 = 1; i2 < n2-1; i2++){
+				for(int i1 = 1; i1 < n1-1; i1++){
+					acc.s = acc.s + r[i3][i2][i1] * r[i3][i2][i1];
 					a = fabs(r[i3][i2][i1]);
-					if(a > a_worker){a_worker = a;}
+					if(a > acc.a){acc.a = a;}
 				}
 			}
 		}
-
-		critical_section.lock();
-		s += s_worker;
-		if(a_worker > *rnmu){*rnmu = a_worker;}
-		critical_section.unlock();
-
 	});
 
-	*rnm2 = sqrt(s/dn);
+	*rnmu = total.a;
+	*rnm2 = sqrt(total.s/dn);
 	if(timeron){timer_stop(T_NORM2);}
 }
 
@@ -919,52 +849,37 @@ static void psinv(void* pointer_r, void* pointer_u, int n1, int n2, int n3, doub
 #else
 	double (*r)[n2][n1] = (double (*)[n2][n1])pointer_r;
 	double (*u)[n2][n1] = (double (*)[n2][n1])pointer_u;	
-#endif	
-
-	int i3, i2, i1;
-	double r1[M], r2[M];
-
-	if(timeron){timer_start(T_PSINV);}
-
-	tbb::parallel_for(tbb::blocked_range<size_t>(1, n3-1,(int)(n3/num_workers)-1), [&](const tbb::blocked_range<size_t>& r_tbb){
-    	double r1[M], r2[M];
-    	int i3, i2, i1;
-#ifdef __clang__
-		using custom_cast = double (*)[n2][n1];
-		custom_cast r = reinterpret_cast<custom_cast>(pointer_r);
-		using custom_cast2 = double (*)[n2][n1];
-		custom_cast2 u = reinterpret_cast<custom_cast2>(pointer_u);		
-#else
-		double (*r)[n2][n1] = (double (*)[n2][n1])pointer_r;
-		double (*u)[n2][n1] = (double (*)[n2][n1])pointer_u;	
 #endif
 
-		for (i3 = r_tbb.begin(); i3 != r_tbb.end(); i3++) {
-			for(i2 = 1; i2 < n2-1; i2++){
-				for(i1 = 0; i1 < n1; i1++){
-					r1[i1] = r[i3][i2-1][i1] + r[i3][i2+1][i1]
-						+ r[i3-1][i2][i1] + r[i3+1][i2][i1];
-					r2[i1] = r[i3-1][i2-1][i1] + r[i3-1][i2+1][i1]
-						+ r[i3+1][i2-1][i1] + r[i3+1][i2+1][i1];
-				}
-				for(i1 = 1; i1 < n1-1; i1++){
-					u[i3][i2][i1] = u[i3][i2][i1]
-						+ c[0] * r[i3][i2][i1]
-						+ c[1] * ( r[i3][i2][i1-1] + r[i3][i2][i1+1]
-								+ r1[i1] )
-						+ c[2] * ( r2[i1] + r1[i1-1] + r1[i1+1] );
-					/*
-					 * --------------------------------------------------------------------
-					 * assume c(3) = 0    (enable line below if c(3) not= 0)
-					 * --------------------------------------------------------------------
-					 * > + c(3) * ( r2(i1-1) + r2(i1+1) )
-					 * --------------------------------------------------------------------
-					 */
-				}
+	/* r1, r2 are scratch rows, private to each i3 iteration below */
+
+	if(timeron){timer_start(T_PSINV);}
+	cilk_for(int i3 = 1; i3 < n3-1; i3++){
+		double r1[M], r2[M];
+		int i2, i1;
+		for(i2 = 1; i2 < n2-1; i2++){
+			for(i1 = 0; i1 < n1; i1++){
+				r1[i1] = r[i3][i2-1][i1] + r[i3][i2+1][i1]
+					+ r[i3-1][i2][i1] + r[i3+1][i2][i1];
+				r2[i1] = r[i3-1][i2-1][i1] + r[i3-1][i2+1][i1]
+					+ r[i3+1][i2-1][i1] + r[i3+1][i2+1][i1];
+			}
+			for(i1 = 1; i1 < n1-1; i1++){
+				u[i3][i2][i1] = u[i3][i2][i1]
+					+ c[0] * r[i3][i2][i1]
+					+ c[1] * ( r[i3][i2][i1-1] + r[i3][i2][i1+1]
+							+ r1[i1] )
+					+ c[2] * ( r2[i1] + r1[i1-1] + r1[i1+1] );
+				/*
+				 * --------------------------------------------------------------------
+				 * assume c(3) = 0    (enable line below if c(3) not= 0)
+				 * --------------------------------------------------------------------
+				 * > + c(3) * ( r2(i1-1) + r2(i1+1) )
+				 * --------------------------------------------------------------------
+				 */
 			}
 		}
-	});
-
+	}
 	if(timeron){timer_stop(T_PSINV);}
 
 	/*
@@ -1023,52 +938,35 @@ static void resid(void* pointer_u, void* pointer_v, void* pointer_r, int n1, int
 	double (*r)[n2][n1] = (double (*)[n2][n1])pointer_r;		
 #endif
 
-	int i3, i2, i1;
-	double u1[M], u2[M];
+	/* u1, u2 are scratch rows, private to each i3 iteration below */
 
 	if(timeron){timer_start(T_RESID);}
-		tbb::parallel_for(tbb::blocked_range<size_t>(1, n3-1,(int)(n3/num_workers)-1), [&](const tbb::blocked_range<size_t>& r_tbb){
-#ifdef __clang__
-		using custom_cast = double (*)[n2][n1];
-		custom_cast u = reinterpret_cast<custom_cast>(pointer_u);
-		using custom_cast2 = double (*)[n2][n1];
-		custom_cast2 v = reinterpret_cast<custom_cast2>(pointer_v);
-		using custom_cast3 = double (*)[n2][n1];
-		custom_cast3 r = reinterpret_cast<custom_cast3>(pointer_r);
-#else
-		double (*u)[n2][n1] = (double (*)[n2][n1])pointer_u;
-		double (*v)[n2][n1] = (double (*)[n2][n1])pointer_v;
-		double (*r)[n2][n1] = (double (*)[n2][n1])pointer_r;		
-#endif
-
-		int i3, i2, i1;
+	cilk_for(int i3 = 1; i3 < n3-1; i3++){
 		double u1[M], u2[M];
-
-		for (i3 = r_tbb.begin(); i3 != r_tbb.end(); i3++) {
-			for(i2 = 1; i2 < n2-1; i2++){
-				for(i1 = 0; i1 < n1; i1++){
-					u1[i1] = u[i3][i2-1][i1] + u[i3][i2+1][i1]
-						+ u[i3-1][i2][i1] + u[i3+1][i2][i1];
-					u2[i1] = u[i3-1][i2-1][i1] + u[i3-1][i2+1][i1]
-						+ u[i3+1][i2-1][i1] + u[i3+1][i2+1][i1];
-				}
-				for(i1 = 1; i1 < n1-1; i1++){
-					r[i3][i2][i1] = v[i3][i2][i1]
-						- a[0] * u[i3][i2][i1]
-						/*
-						 * ---------------------------------------------------------------------
-						 * assume a(1) = 0 (enable 2 lines below if a(1) not= 0)
-						 * ---------------------------------------------------------------------
-						 * > - a(1) * ( u(i1-1,i2,i3) + u(i1+1,i2,i3)
-						 * > + u1(i1) )
-						 * ---------------------------------------------------------------------
-						 */
-						- a[2] * ( u2[i1] + u1[i1-1] + u1[i1+1] )
-						- a[3] * ( u2[i1-1] + u2[i1+1] );
-				}
+		int i2, i1;
+		for(i2 = 1; i2 < n2-1; i2++){
+			for(i1 = 0; i1 < n1; i1++){
+				u1[i1] = u[i3][i2-1][i1] + u[i3][i2+1][i1]
+					+ u[i3-1][i2][i1] + u[i3+1][i2][i1];
+				u2[i1] = u[i3-1][i2-1][i1] + u[i3-1][i2+1][i1]
+					+ u[i3+1][i2-1][i1] + u[i3+1][i2+1][i1];
+			}
+			for(i1 = 1; i1 < n1-1; i1++){
+				r[i3][i2][i1] = v[i3][i2][i1]
+					- a[0] * u[i3][i2][i1]
+					/*
+					 * ---------------------------------------------------------------------
+					 * assume a(1) = 0 (enable 2 lines below if a(1) not= 0)
+					 * ---------------------------------------------------------------------
+					 * > - a(1) * ( u(i1-1,i2,i3) + u(i1+1,i2,i3)
+					 * > + u1(i1) )
+					 * ---------------------------------------------------------------------
+					 */
+					- a[2] * ( u2[i1] + u1[i1-1] + u1[i1+1] )
+					- a[3] * ( u2[i1-1] + u2[i1+1] );
 			}
 		}
-	});
+	}
 	if(timeron){timer_stop(T_RESID);}
 
 	/*
@@ -1107,11 +1005,11 @@ static void rprj3(void* pointer_r, int m1k, int m2k, int m3k, void* pointer_s, i
 #else
 	double (*r)[m2k][m1k] = (double (*)[m2k][m1k])pointer_r;
 	double (*s)[m2j][m1j] = (double (*)[m2j][m1j])pointer_s;		
-#endif	
+#endif		
 
-	int j3, j2, j1, i3, i2, i1, d1, d2, d3, j;
+	int d1, d2, d3, j;
 
-	double x1[M], y1[M], x2, y2;
+	/* x1, y1 are scratch rows, private to each j3 iteration below */
 
 	if(timeron){timer_start(T_RPRJ3);}
 	if(m1k == 3){
@@ -1129,45 +1027,33 @@ static void rprj3(void* pointer_r, int m1k, int m2k, int m3k, void* pointer_s, i
 	}else{
 		d3 = 1;
 	}
-	tbb::parallel_for(tbb::blocked_range<size_t>(1, m3j-1,(int)(m3j/num_workers)-1), [&](const tbb::blocked_range<size_t>& r_tbb){
-#ifdef __clang__
-		using custom_cast = double (*)[m2k][m1k];
-		custom_cast r = reinterpret_cast<custom_cast>(pointer_r);
-		using custom_cast2 = double (*)[m2j][m1j];
-		custom_cast2 s = reinterpret_cast<custom_cast2>(pointer_s);	
-#else
-        double (*r)[m2k][m1k] = (double (*)[m2k][m1k])pointer_r;
-		double (*s)[m2j][m1j] = (double (*)[m2j][m1j])pointer_s;	
-#endif	
-		int j3, j2, j1, i3, i2, i1;
+	cilk_for(int j3 = 1; j3 < m3j-1; j3++){
 		double x1[M], y1[M], x2, y2;
-
-		for(j3 = r_tbb.begin(); j3 != r_tbb.end(); j3++) {
-			i3 = 2*j3-d3;		
-			for(j2 = 1; j2 < m2j-1; j2++){
-				i2 = 2*j2-d2;
-				for(j1 = 1; j1 < m1j; j1++){
-					i1 = 2*j1-d1;				
-					x1[i1] = r[i3+1][i2][i1] + r[i3+1][i2+2][i1]
-						+ r[i3][i2+1][i1] + r[i3+2][i2+1][i1];
-					y1[i1] = r[i3][i2][i1] + r[i3+2][i2][i1]
-						+ r[i3][i2+2][i1] + r[i3+2][i2+2][i1];
-				}
-				for(j1 = 1; j1 < m1j-1; j1++){
-					i1 = 2*j1-d1;				
-					y2 = r[i3][i2][i1+1] + r[i3+2][i2][i1+1]
-						+ r[i3][i2+2][i1+1] + r[i3+2][i2+2][i1+1];
-					x2 = r[i3+1][i2][i1+1] + r[i3+1][i2+2][i1+1]
-						+ r[i3][i2+1][i1+1] + r[i3+2][i2+1][i1+1];
-					s[j3][j2][j1] =
-						0.5 * r[i3+1][i2+1][i1+1]
-						+ 0.25 * ( r[i3+1][i2+1][i1] + r[i3+1][i2+1][i1+2] + x2)
-						+ 0.125 * ( x1[i1] + x1[i1+2] + y2)
-						+ 0.0625 * ( y1[i1] + y1[i1+2] );
-				}
+		int j2, j1, i3, i2, i1;
+		i3 = 2*j3-d3;		
+		for(j2 = 1; j2 < m2j-1; j2++){
+			i2 = 2*j2-d2;
+			for(j1 = 1; j1 < m1j; j1++){
+				i1 = 2*j1-d1;				
+				x1[i1] = r[i3+1][i2][i1] + r[i3+1][i2+2][i1]
+					+ r[i3][i2+1][i1] + r[i3+2][i2+1][i1];
+				y1[i1] = r[i3][i2][i1] + r[i3+2][i2][i1]
+					+ r[i3][i2+2][i1] + r[i3+2][i2+2][i1];
+			}
+			for(j1 = 1; j1 < m1j-1; j1++){
+				i1 = 2*j1-d1;				
+				y2 = r[i3][i2][i1+1] + r[i3+2][i2][i1+1]
+					+ r[i3][i2+2][i1+1] + r[i3+2][i2+2][i1+1];
+				x2 = r[i3+1][i2][i1+1] + r[i3+1][i2+2][i1+1]
+					+ r[i3][i2+1][i1+1] + r[i3+2][i2+1][i1+1];
+				s[j3][j2][j1] =
+					0.5 * r[i3+1][i2+1][i1+1]
+					+ 0.25 * ( r[i3+1][i2+1][i1] + r[i3+1][i2+1][i1+2] + x2)
+					+ 0.125 * ( x1[i1] + x1[i1+2] + y2)
+					+ 0.0625 * ( y1[i1] + y1[i1+2] );
 			}
 		}
-	});
+	}
 	if(timeron){timer_stop(T_RPRJ3);}
 
 	j=k-1;
@@ -1242,7 +1128,7 @@ static void showall(void* pointer_z, int n1, int n2, int n3){
 	custom_cast z = reinterpret_cast<custom_cast>(pointer_z);	
 #else
 	double (*z)[n2][n1] = (double (*)[n2][n1])pointer_z;	
-#endif
+#endif	
 
 	int i1,i2,i3;
 	int m1, m2, m3;
@@ -1272,10 +1158,9 @@ static void zero3(void* pointer_z, int n1, int n2, int n3){
 		double (*z)[n2][n1] = (double (*)[n2][n1])pointer_z;
 #endif	
 
-	int i1, i2, i3;
-	for(i3 = 0;i3 < n3; i3++){
-		for(i2 = 0; i2 < n2; i2++){
-			for(i1 = 0; i1 < n1; i1++){
+	cilk_for(int i3 = 0; i3 < n3; i3++){
+		for(int i2 = 0; i2 < n2; i2++){
+			for(int i1 = 0; i1 < n1; i1++){
 				z[i3][i2][i1] = 0.0;
 			}
 		}
@@ -1295,7 +1180,7 @@ static void zran3(void* pointer_z, int n1, int n2, int n3, int nx, int ny, int k
 	custom_cast z = reinterpret_cast<custom_cast>(pointer_z);
 #else
 	double (*z)[n2][n1] = (double (*)[n2][n1])pointer_z;
-#endif
+#endif	
 
 	int i0, m0, m1;
 
