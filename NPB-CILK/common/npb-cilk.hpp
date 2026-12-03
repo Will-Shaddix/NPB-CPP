@@ -45,6 +45,7 @@ This header holds the helpers shared by the OpenCilk benchmarks:
   npb_cilk::reduce<T, Op>(lo, hi, body)   deterministic block reduction
   npb_cilk::sum(lo, hi, body)             reduce<double, op_plus>
   npb_cilk::for_blocks(lo, hi, body)      parallel loop over fixed blocks
+  npb_cilk::retain_heap_scratch()          keep freed heap scratch for reuse
   npb_cilk::nworkers_string()             worker count for the banner
   NPB_WSP_BEGIN() / NPB_WSP_END(tag)      Cilkscale work/span probes
 */
@@ -55,6 +56,9 @@ This header holds the helpers shared by the OpenCilk benchmarks:
 #include <cilk/cilk.h>
 #include <cilk/cilk_api.h>
 #include <cstdio>
+#if defined(__GLIBC__) || defined(__linux__)
+#include <malloc.h>
+#endif
 #include <memory>
 #include <new>
 #include <type_traits>
@@ -178,6 +182,28 @@ static void for_blocks(long lo, long hi, Body body){
 	cilk_for(long b = 0; b < nb; b++){
 		body(block_begin(lo, n, nb, b), block_begin(lo, n, nb, b+1));
 	}
+}
+
+/*
+ * --------------------------------------------------------------------
+ * retain_heap_scratch: keep freed heap memory for reuse.
+ *
+ * With per-block heap scratch (DC-8) every block allocates and frees
+ * its own buffers. glibc serves allocations above 128 KB with mmap
+ * and gives large freed areas back to the system, so each block then
+ * touches fresh, zero-filled pages: SP class A took 1.7x the NPB-SER
+ * time, with 6.8 million page faults instead of 12 thousand. Raising
+ * the mmap and trim thresholds keeps freed scratch in the allocator,
+ * where the next block reuses it. Call once at the start of main.
+ * Each worker holds at most one scratch set at a time, so the memory
+ * kept is about (number of workers) x (one set).
+ * --------------------------------------------------------------------
+ */
+static inline void retain_heap_scratch(){
+#if defined(__GLIBC__)
+	mallopt(M_MMAP_THRESHOLD, 32*1024*1024);  /* glibc maximum */
+	mallopt(M_TRIM_THRESHOLD, 512*1024*1024);
+#endif
 }
 
 /* convenience: sum of doubles */
